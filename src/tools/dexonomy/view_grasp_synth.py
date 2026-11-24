@@ -21,6 +21,7 @@ The viewer binds to 127.0.0.1.
 from __future__ import annotations
 
 import argparse
+import copy
 import time
 from pathlib import Path
 
@@ -98,6 +99,7 @@ class _Cell:
 
   def __init__(self, m, offset, q, target, pose, label):
     self.m, self.offset, self.q, self.target, self.pose = m, offset, q, target, pose
+    self.hand_q = self.hand_rot = self.gravity = None  # per-cell wrist (see view)
     self.label_text, self.label = label, None
     self.data = mujoco.MjData(m)
     self.obj_adr = int(m.joint("object_free").qposadr[0])
@@ -175,7 +177,17 @@ def view(args, obj, cfg: GraspSynthCfg, data: dict) -> None:
         row = data["row_names"][p] if "row_names" in data else f"pose {p}"
         label = f"{row} / grasp {g}  r={res[g]:.3f}"
         pose = data[f"{t}/pose{p}"][g] if f"{t}/pose{p}" in data else poses[p]
-        cells.append(_Cell(mt, offset, q_all[g], tgt[g], pose, label))
+        wrist = data.get(f"{t}/hand_quat{p}")
+        if wrist is None:
+          cells.append(_Cell(mt, offset, q_all[g], tgt[g], pose, label))
+        else:  # this grasp's own wrist orientation: own model, gravity in its hand frame
+          c = _Cell(copy.deepcopy(mt), offset, q_all[g], tgt[g], pose, label)
+          c.hand_q = np.asarray(wrist[g], float) / np.linalg.norm(wrist[g])
+          r = np.empty(9)
+          mujoco.mju_quat2Mat(r, c.hand_q)
+          c.hand_rot = r.reshape(3, 3)
+          c.gravity = c.hand_rot.T @ np.array([0.0, 0.0, -9.81])
+          cells.append(c)
       if len(q_all) == 0:
         row = data["row_names"][p] if "row_names" in data else f"pose {p}"
         empty.append((np.array([0.0, -p * SPACING, 0.0]), poses[p], row))
@@ -257,15 +269,15 @@ def view(args, obj, cfg: GraspSynthCfg, data: dict) -> None:
         mujoco.mju_mat2Quat(gq[i, k], d.geom_xmat[g])
       op[i] = d.xpos[obj_body]
       oq[i] = d.xquat[obj_body]
-    gq = _quat_mul_batch(np.broadcast_to(hand_q, gq.shape), gq)
-    gp = gp @ hand_rot.T + offsets[:, None]
+    cq = np.array([hand_q if c.hand_q is None else c.hand_q for c in cells])
+    cr = np.array([hand_rot if c.hand_rot is None else c.hand_rot for c in cells])
+    gq = _quat_mul_batch(np.broadcast_to(cq[:, None], gq.shape), gq)
+    gp = np.einsum("nij,nkj->nki", cr, gp) + offsets[:, None]
     for k, g in enumerate(geoms):
       meshes[g].batched_wxyzs = gq[:, k]
       meshes[g].batched_positions = gp[:, k]
-    meshes["object"].batched_wxyzs = _quat_mul_batch(
-      np.broadcast_to(hand_q, oq.shape), oq
-    )
-    meshes["object"].batched_positions = op @ hand_rot.T + offsets
+    meshes["object"].batched_wxyzs = _quat_mul_batch(cq, oq)
+    meshes["object"].batched_positions = np.einsum("nij,nj->ni", cr, op) + offsets
     meshes["object_axes"].batched_wxyzs = meshes["object"].batched_wxyzs
     meshes["object_axes"].batched_positions = meshes["object"].batched_positions
 
@@ -304,6 +316,10 @@ def view(args, obj, cfg: GraspSynthCfg, data: dict) -> None:
   def set_gravity(_=None) -> None:
     for model in models.values():
       model.opt.gravity[:] = gravity_palm if gravity.value else 0.0
+    for grp in groups.values():
+      for c in grp["cells"]:
+        if c.gravity is not None:
+          c.m.opt.gravity[:] = c.gravity if gravity.value else 0.0
 
   choice.on_update(lambda _: state.update(show=True))
   restart.on_click(lambda _: state.update(reset=True))
