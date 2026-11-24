@@ -169,6 +169,16 @@ def stapler_half_open_parts() -> list[Part]:
   return stapler_parts(open_deg=7.5)
 
 
+def stapler_pd_parts() -> list[Part]:
+  """The stapler (15 deg open); its upper assembly on a hinge (ARTICULATIONS)."""
+  return stapler_parts()
+
+
+def stapler_half_open_pd_parts() -> list[Part]:
+  """The stapler opened 7.5 deg; its upper assembly on a hinge (ARTICULATIONS)."""
+  return stapler_parts(open_deg=7.5)
+
+
 def spray_parts(
   radius: float = 0.0203125,
   height: float = 0.1171875,
@@ -355,7 +365,121 @@ COMPOUND_OBJECTS = {
   "remocon": remocon_parts,
   "flashlight": flashlight_parts,
   "iphone18pro": iphone18pro_parts,
+  # The spray with its trigger on a spring-damper slide joint (ARTICULATIONS);
+  # rigid everywhere else (grasp synthesis, shapes).
+  "spray_pd": spray_parts,
+  "stapler_pd": stapler_pd_parts,
+  "stapler_half_open_pd": stapler_half_open_pd_parts,
 }
+
+
+@dataclass(frozen=True)
+class PartJoint:
+  """Parts ``parts`` (indices into the compound's parts) on a child body,
+  moving relative to the rest on one joint. The joint is passive: a spring
+  (``stiffness`` [N/m or N m/rad], towards ``springref``) and a damper
+  (``damping``), i.e. a PD hold at ``springref`` within ``range``."""
+
+  name: str
+  parts: tuple[int, ...]
+  kind: str = "slide"  # "slide" | "hinge"
+  axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
+  range: tuple[float, float] = (-0.004, 0.0)
+  stiffness: float = 500.0
+  damping: float = 2.0
+  springref: float = 0.0
+  # Added inertia [kg or kg m^2] and stiff limits: a light part on the default
+  # limit parameters sinks millimetres past its stops at the training
+  # timestep (0.01 s); with these it stays within ~0.3 mm up to 10 N.
+  armature: float = 0.05
+  solimp_limit: tuple[float, ...] = (0.99, 0.999, 0.0005, 0.5, 2.0)
+  # Joint anchor (parts frame; a hinge turns about it), and which end of
+  # ``range`` is the released pose ("upper" / "lower"; pressing moves to the
+  # other end).
+  anchor: tuple[float, float, float] = (0.0, 0.0, 0.0)
+  rest_end: str = "upper"
+  # The finger that presses it (0 thumb ... 4 pinky): the press reward waits
+  # for this fingertip on its target (grasp stage).
+  press_finger: int = 1
+
+  @property
+  def rest(self) -> float:
+    return self.range[1] if self.rest_end == "upper" else self.range[0]
+
+  @property
+  def pressed(self) -> float:
+    return self.range[0] if self.rest_end == "upper" else self.range[1]
+
+
+def _stapler_hinge(open_deg: float) -> PartJoint:
+  """The stapler's upper assembly (parts 2-5) on its hinge (y axis through
+  the hinge cylinder): released at the modelled opening, pressed closed by
+  ``open_deg`` (positive about y moves the front down) until the magazine
+  meets the base. The spring is preloaded against the open stop (springref
+  2 deg further open): ~0.5 N at the front at rest, ~3-5 N closed."""
+  hinge = np.asarray(stapler_parts(open_deg)[1].pos, float)
+  return PartJoint(
+    name="lid",
+    parts=(2, 3, 4, 5),
+    kind="hinge",
+    axis=(0.0, 1.0, 0.0),
+    range=(0.0, float(np.radians(open_deg))),
+    stiffness=0.5,
+    damping=0.01,
+    springref=float(-np.radians(5.0)),
+    armature=0.001,
+    anchor=tuple(hinge.tolist()),
+    rest_end="lower",
+    press_finger=0,  # the thumb on the top plate
+  )
+
+
+# Spray trigger: 12 mm of travel down the can's axis (of its 18.75 mm); the
+# spring is preloaded against the top stop (springref 2 mm above it: ~1 N at
+# rest, ~7 N at the bottom), damped at 2 N s/m.
+ARTICULATIONS: dict[str, tuple[PartJoint, ...]] = {
+  "stapler_pd": (_stapler_hinge(15.0),),
+  "stapler_half_open_pd": (_stapler_hinge(7.5),),
+  "spray_pd": (
+    PartJoint(
+      name="trigger",
+      parts=(1,),
+      kind="slide",
+      axis=(0.0, 0.0, 1.0),
+      range=(-0.012, 0.0),
+      stiffness=500.0,
+      damping=2.0,
+      springref=0.002,
+    ),
+  ),
+}
+
+
+def _part_distance(part: Part, point: np.ndarray) -> float:
+  """Distance [m] from a point (parts frame) to a part's surface (negative
+  inside)."""
+  q = np.asarray(part.quat, float)
+  conj = (q[0], -q[1], -q[2], -q[3])
+  local = _rotate_vec(conj, np.asarray(point, float) - np.asarray(part.pos, float))
+  if part.kind == "box":
+    d = np.abs(local) - np.asarray(part.size[:3], float)
+  else:
+    radius, half = part.size[:2]
+    d = np.array([np.hypot(local[0], local[1]) - radius, abs(local[2]) - half])
+  return float(np.linalg.norm(np.maximum(d, 0.0)) + min(d.max(), 0.0))
+
+
+def articulated_body(name: str, point) -> str:
+  """The compound body (``cube`` or ``cube_<joint>``) carrying the part
+  nearest to ``point`` (the env body frame, at the parts' COM, as grasp sets
+  store tip targets): a fingertip target there moves with it."""
+  parts = COMPOUND_OBJECTS[name]()
+  in_parts = np.asarray(point, float) + _parts_com(parts)
+  nearest = int(np.argmin([_part_distance(p, in_parts) for p in parts]))
+  for joint in ARTICULATIONS.get(name, ()):
+    if nearest in joint.parts:
+      return f"cube_{joint.name}"
+  return "cube"
 
 
 def compound_spec(name: str) -> mujoco.MjSpec:
@@ -364,9 +488,36 @@ def compound_spec(name: str) -> mujoco.MjSpec:
   com = _parts_com(parts)
 
   spec = mujoco.MjSpec()
-  body = spec.worldbody.add_body(name="cube")
-  body.add_freejoint(name="cube_freejoint")
+  spec.compiler.degree = False  # hinge ranges / springrefs are in radians
+  root = spec.worldbody.add_body(name="cube")
+  root.add_freejoint(name="cube_freejoint")
+  # Articulated parts go on child bodies (same frame as the root, so every
+  # part keeps its place) moving on their joint.
+  owner = {}
+  for joint in ARTICULATIONS.get(name, ()):
+    child = root.add_body(name=f"cube_{joint.name}")
+    kind = (
+      mujoco.mjtJoint.mjJNT_SLIDE
+      if joint.kind == "slide"
+      else mujoco.mjtJoint.mjJNT_HINGE
+    )
+    child.add_joint(
+      name=f"cube_{joint.name}_joint",
+      type=kind,
+      pos=(np.asarray(joint.anchor, float) - com).tolist(),
+      axis=list(joint.axis),
+      range=list(joint.range),
+      limited=mujoco.mjtLimited.mjLIMITED_TRUE,
+      stiffness=joint.stiffness,
+      springref=joint.springref,
+      damping=joint.damping,
+      armature=joint.armature,
+      solimp_limit=list(joint.solimp_limit),
+    )
+    for k in joint.parts:
+      owner[k] = child
   for i, (part, mass) in enumerate(zip(parts, masses, strict=True)):
+    body = owner.get(i, root)
     if part.kind == "box":
       geom_type, size = mujoco.mjtGeom.mjGEOM_BOX, list(part.size)
     else:
@@ -398,7 +549,7 @@ def compound_spec(name: str) -> mujoco.MjSpec:
       solimp=[0.85, 0.85, 0.001, 0.5, 2.0],
       **common,
     )
-  body.add_site(name="cube_center", pos=[0.0, 0.0, 0.0], group=4)
+  root.add_site(name="cube_center", pos=[0.0, 0.0, 0.0], group=4)
   return spec
 
 

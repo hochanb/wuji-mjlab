@@ -1,0 +1,3 @@
+name: spray_pd
+kind: compound
+compound: spray_pd      # the spray with its trigger on a spring-damper slide (12 mm travel; compound_objects.ARTICULATIONS)

@@ -1,0 +1,26 @@
+# Goal: the previous stapler goal hand re-grasped in simulation (hand opened,
+# then closed on the stapler under 0.5 g, settled 1 s at 1 g; thumb joint 1
+# 0.15 rad further out than the old goal, thumb joint 4 left open). Object
+# pose and finger joints are the settled state; tips are the finger pads
+# projected onto the stapler, weighted 1 where the pad touches; joints
+# weighted 1 for the fingers touching the stapler. Object frame: the
+# stapler body frame of the env (at the parts' COM).
+# Made with src/tools/stapler_goal (regrasp_make.py, save_goal.py).
+# Object: stapler_half_open (same hand and object pose values, its own geometry).
+version: 1
+hand: wuji_hand2_right
+units: {length: m, angle: rad}
+frames: {object_pose: wrist, tip: object}
+grasps:
+  - id: 0
+    object_pose:
+      pos: [0.02256, 0.02251, -0.07254]
+      quat_wxyz: [0.94685, -0.08617, 0.30992, -0.00047]
+      weights: {pos: 1, rot: 1}
+    tip:
+      points: [[0.04176, 0.00901, 0.02521], [0.01552, 0.01183, -0.02051], [-0.01514, 0.0175, -0.01541], [-0.04055, 0.015, -0.0058], [-0.05688, 0.0175, -0.01251]]
+      normals: [[-0.1305, 0.0, 0.9914], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.1305, 0.0, -0.9914], [0.0, 0.0, 1.0]]
+      weights: [1, 1, 1, 1, 1]
+    joint:
+      q: [-0.3124, -0.1811, 0.891, 0.286, 0.0003, 0.2377, 1.6025, 1.2033, 0.6713, 0.0388, 1.5787, 1.0458, 0.8624, 0.0006, 1.718, 0.909, 0.7929, 0.0132, 1.7425, 0.8612]
+      weights: [1, 1, 1, 1, 1]
