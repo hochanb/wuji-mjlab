@@ -14,7 +14,9 @@ Two steps:
 Training files (many-to-one curriculum, many-to-many) and their subsets come
 from src/tools/make_grasp_trainings.py, which works on any grasp set.
 
-Grasp-stage fields: object pose in the palm frame and finger joints from the
+Grasp-stage fields: object pose in the palm frame (the object's env body
+frame: a compound's geoms are centred on the parts' COM, so pool poses, in
+the parts frame, are moved there) and finger joints from the
 grasp (``joint_pos``, just touching); tip targets are the fingertip pad
 reference points (``HAND2_TIP_PAD_POINTS``) projected onto the object
 surface, with the outward normal there. Weights: pose 1; joints 1 for the
@@ -198,17 +200,35 @@ def _tip_targets(obj, object_pose: np.ndarray, joint_pos: np.ndarray):
   return points.reshape(g, 5, 3), normals.reshape(g, 5, 3), pad, touch
 
 
-def _grasp_set(pool: dict, rows: np.ndarray, tips, joint_w: str, tip_w: str):
+def _body_origin(name: str) -> np.ndarray:
+  """The env body origin of compound ``name`` in the parts frame: its parts'
+  COM (``compound_spec`` centres the geoms there). Grasp synthesis and the
+  pool use the parts frame; grasp sets use the body frame."""
+  from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
+    COMPOUND_OBJECTS,
+    _parts_com,
+  )
+
+  return np.asarray(_parts_com(COMPOUND_OBJECTS[name]()), np.float64)
+
+
+def _grasp_set(
+  pool: dict, rows: np.ndarray, tips, joint_w: str, tip_w: str, origin: np.ndarray
+):
+  """Grasp-stage set of pool ``rows``, moved from the parts frame to the body
+  frame whose origin is ``origin`` (parts frame)."""
   from wuji_mjlab.tasks.reorient.grasp_stage.schema import GraspSet
 
   points, normals, pad, touch = tips
   g = len(rows)
+  pose = pool["object_pose"][rows].astype(np.float64)
+  pos = pose[:, :3] + np.einsum("gij,j->gi", _quat_mat(pose[:, 3:]), origin)
   return GraspSet(
     ids=rows.astype(np.int64),  # row in the merged pool
-    object_pos=pool["object_pose"][rows, :3].astype(np.float32),
-    object_quat=pool["object_pose"][rows, 3:].astype(np.float32),
+    object_pos=pos.astype(np.float32),
+    object_quat=pose[:, 3:].astype(np.float32),
     pose_weights=np.ones((g, 2), np.float32),
-    tip_points=points[rows].astype(np.float32),
+    tip_points=(points[rows] - origin).astype(np.float32),
     tip_normals=normals[rows].astype(np.float32),
     tip_weights=(pad[rows] & (tip_w == "pad")).astype(np.float32),
     joint_q=pool["joint_pos"][rows].astype(np.float32),
@@ -225,7 +245,13 @@ def sets(args) -> None:
   )
 
   pool = _load_pools(args.pool)
-  obj_name = pool["object"]
+  obj_name = str(pool["object"])
+  origin = _body_origin(obj_name)
+  if np.any(origin):
+    print(
+      f"body origin (parts COM) {np.round(origin * 1000, 2).tolist()} mm: "
+      "poses and tips moved"
+    )
   n_all = len(pool["joint_pos"])
   keep = _dedupe(pool, args.dedupe_pos, math.radians(args.dedupe_rot))
   # Goal grasps need every joint (w_joint = 1) within the soft limits.
@@ -249,7 +275,9 @@ def sets(args) -> None:
     strict=True,
   ):
     a[rows] = b
-  everything = _grasp_set(pool, rows, tips, args.joint_weights, args.tip_weights)
+  everything = _grasp_set(
+    pool, rows, tips, args.joint_weights, args.tip_weights, origin
+  )
   types, counts = np.unique(pool["grasp_type"][rows], return_counts=True)
   print(f"{len(rows)} grasps of {len(types)} types:")
   for t, c in sorted(zip(types, counts, strict=True), key=lambda x: -x[1]):

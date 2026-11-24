@@ -347,12 +347,10 @@ def view(args, obj, cfg: GraspSynthCfg, data: dict) -> None:
       draw(t)
       held = 0
       for c in cells:
-        mm, deg = c.drift()
-        ok = mm * 1e-3 <= cfg.max_pos_drift and np.radians(deg) <= cfg.max_rot_drift
+        drift_m, deg = c.drift()  # metres, degrees
+        ok = drift_m <= cfg.max_pos_drift and np.radians(deg) <= cfg.max_rot_drift
         held += ok
-        c.label.text = (
-          f"{c.label_text}\n{'OK' if ok else 'MOVED'} {mm:.1f} mm {deg:.1f} deg"
-        )
+        c.label.text = f"{c.label_text}\n{'OK' if ok else 'MOVED'} {drift_m * 1e3:.1f} mm {deg:.1f} deg"
       phase = (
         "settling (object pinned)"
         if state["step"] < settle
