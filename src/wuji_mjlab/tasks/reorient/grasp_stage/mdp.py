@@ -197,6 +197,53 @@ def grasp_pos_err(
 CONDITION_TERMS = ("grasp_weights", "grasp_joint_goal", "object_encoding")
 
 
+def _object_joints(env, joint_names: str) -> torch.Tensor:
+  """The object's joints as a device index tensor (a Python list would be
+  copied to the device on every call, which CUDA graph capture forbids)."""
+  obj: Entity = env.scene[_OBJECT.name]
+  return _cached(
+    env,
+    ("object_joints", joint_names),
+    lambda: torch.tensor(obj.find_joints(joint_names)[0], device=env.device),
+  )
+
+
+def articulation_joint_pos(
+  env, joint_names: str, rest: float, pressed: float
+) -> torch.Tensor:
+  """[N, J] the object's articulation joints, 1 at ``rest`` (released) to -1
+  at ``pressed`` (e.g. the spray trigger at the bottom, the stapler closed)."""
+  obj: Entity = env.scene[_OBJECT.name]
+  q = obj.data.joint_pos[:, _object_joints(env, joint_names)]
+  return (2.0 * (q - pressed) / (rest - pressed) - 1.0).clamp(-1.0, 1.0)
+
+
+def articulation_press(
+  env,
+  joint_names: str,
+  rest: float,
+  pressed: float,
+  command_name: str = "reorient_command",
+  finger: int = 1,
+  pos_bound: float = 0.015,
+  ori_bound: float = 0.3,
+  tip_bound: float = 0.01,
+) -> torch.Tensor:
+  """How far the object's articulation is pressed from ``rest`` towards
+  ``pressed`` (0..1, mean over its joints), paid only once the object is near
+  its goal pose (position within ``pos_bound`` [m], orientation within
+  ``ori_bound`` [rad]) and ``finger``'s tip (1: index) within ``tip_bound``
+  [m] of its target, which rides on the pressed part."""
+  cmd = env.command_manager.get_term(command_name)
+  obj: Entity = env.scene[_OBJECT.name]
+  q = obj.data.joint_pos[:, _object_joints(env, joint_names)]
+  depth = ((q - rest) / (pressed - rest)).clamp(0.0, 1.0).mean(-1)
+  ori = quat_error_magnitude(obj.data.root_link_quat_w, cmd.goal_quat_w)
+  tip = cmd.tip_offset_b()[:, finger].norm(dim=-1)
+  gate = (cmd.pos_error() < pos_bound) & (ori < ori_bound) & (tip < tip_bound)
+  return gate.float() * depth
+
+
 def observation_layout(env) -> dict[str, list[dict]]:
   """Per observation group, each term's slice, kind and noise, in order."""
   om, layout = env.observation_manager, {}

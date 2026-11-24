@@ -1,0 +1,34 @@
+# spray_pd grasps grasps/spray_pd_dex_3k_trig (dexonomy): 3001, 33 grasp types; training from
+# src/tools/make_grasp_trainings.py; grasp sets not in git.
+# many-to-one curriculum: one goal, 5 stages adding initial grasps by
+# object pose distance to the goal (nearest first).
+version: 1
+hand: wuji_hand2_right
+encoding: {name: none, dim: 0}
+object_root: ../objects
+stages:
+  - name: stage1
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage1]}
+    goal_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/goal]}
+    advance: {after_iterations: 1000}
+  - name: stage2
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage2]}
+    goal_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/goal]}
+    advance: {after_iterations: 1000}
+  - name: stage3
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage3]}
+    goal_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/goal]}
+    advance: {after_iterations: 1000}
+  - name: stage4
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage4]}
+    goal_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/goal]}
+    advance: {after_iterations: 1000}
+  - name: stage5
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage5]}
+    goal_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/goal]}
+    advance: {after_iterations: 1000}

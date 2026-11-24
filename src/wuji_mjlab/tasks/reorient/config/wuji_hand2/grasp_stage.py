@@ -26,6 +26,7 @@ from mjlab.sensor import ContactMatch
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 
 from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
+  ARTICULATIONS,
   get_compound_object_cfg,
 )
 from wuji_mjlab.tasks.reorient.grasp_stage import mdp as gmdp
@@ -69,6 +70,28 @@ _WARMUP_SQUEEZE = {
 # base moves everything above it, one near the tip changes the shape less)
 # and each finger is judged by its largest one: with a mean over joints
 # (joint_reduce="mean") the m2o policy left single joints ~0.9 rad off.
+# Articulation press reward (articulation_press): the per-step weight of a
+# full press, and the gate: object within 15 mm / 0.3 rad of its goal pose,
+# the pressing finger's tip (PartJoint.press_finger: the spray's index, the
+# stapler's thumb) within 10 mm of its target on the pressed part.
+_PRESS_REWARD_WEIGHT = 20.0
+_PRESS_GATE = {"pos_bound": 0.015, "ori_bound": 0.3, "tip_bound": 0.01}
+
+
+def _articulation(joints) -> dict:
+  """Joint pattern and released / pressed positions of a compound's
+  articulation (one shared range)."""
+  if len({(j.rest, j.pressed, j.press_finger) for j in joints}) != 1:
+    raise NotImplementedError(
+      "grasp stage: articulations with different ranges or pressing fingers"
+    )
+  return {
+    "joint_names": "|".join(f"cube_{j.name}_joint" for j in joints),
+    "rest": float(joints[0].rest),
+    "pressed": float(joints[0].pressed),
+  }
+
+
 _JOINT_REWARD_PARAMS = {
   "scale": 0.6,
   "gate_floor": 0.3,
@@ -130,9 +153,12 @@ def build_stage_env_cfg(
   entity = get_compound_object_cfg(obj.compound)
   entity.init_state.pos = (x, y, z + 0.04)  # overwritten by the grasp reset
   cfg.scene.entities["object"] = entity
+  joints = ARTICULATIONS.get(obj.compound, ())
   for sensor in cfg.scene.sensors:
     if sensor.name == "tip_object_contact":
-      sensor.secondary = ContactMatch(mode="body", pattern="cube", entity="object")
+      # Articulated objects: the moving parts (cube_<joint>) count too.
+      pattern = "cube.*" if joints else "cube"
+      sensor.secondary = ContactMatch(mode="body", pattern=pattern, entity="object")
   cfg.events.pop("object_size", None)  # scaling extents would pull parts apart
 
   # Goal command: a goal grasp per episode. Grasp sets are passed by folder;
@@ -147,6 +173,7 @@ def build_stage_env_cfg(
       "tip_point_offsets": HAND2_TIP_PAD_POINTS,
       "pad_depth": training.hand_spec.pad_depth,
       "goal_grasp_sets": goal_sets,
+      "articulated_compound": obj.compound if joints else None,
       "goal_neighbors": (
         str(stage.goal_set_folders[obj.name][0] / NEIGHBOR_TABLE)
         if stage.goal_sampling == "neighbors"
@@ -201,6 +228,12 @@ def build_stage_env_cfg(
     terms["grasp_joint_goal"] = ObservationTermCfg(
       func=gmdp.grasp_joint_goal, params=command
     )
+    if joints:  # the articulation's state, e.g. how far the trigger is pressed
+      terms["object_joint_pos"] = ObservationTermCfg(
+        func=gmdp.articulation_joint_pos,
+        params=_articulation(joints),
+        history_length=history,
+      )
     if training.encoding_dim > 0:
       terms["object_encoding"] = ObservationTermCfg(
         func=gmdp.object_encoding, params={"encoding": obj.encoding}
@@ -229,6 +262,19 @@ def build_stage_env_cfg(
     weight=_JOINT_REWARD_WEIGHT,
     params={**command, **_JOINT_REWARD_PARAMS},
   )
+  if joints:
+    # Pressing the articulation (the spray trigger), paid once the object is
+    # near its goal pose and the index tip is on its (moving) target.
+    cfg.rewards["articulation_press"] = RewardTermCfg(
+      func=gmdp.articulation_press,
+      weight=_PRESS_REWARD_WEIGHT,
+      params={
+        **command,
+        **_articulation(joints),
+        **_PRESS_GATE,
+        "finger": joints[0].press_finger,
+      },
+    )
   # The reorient task's pull towards the cage pose works against goal hand
   # shapes; the hand shape is rewarded by grasp_joint alone.
   cfg.rewards.pop("hand_pose", None)

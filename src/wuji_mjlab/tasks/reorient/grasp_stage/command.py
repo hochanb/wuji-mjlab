@@ -105,6 +105,24 @@ class GraspGoalCommand(InHandReorientCommand):
     self.pose_weights = torch.zeros(n, 2, device=dev)  # (w_pos, w_rot)
     self.joint_goal = torch.zeros(n, len(self._finger_joint_ids), device=dev)
     self.joint_weights = torch.zeros(n, k, device=dev)
+    # Articulated objects: each goal tip target rides on the object body
+    # carrying the part it lies on (e.g. the spray's trigger), per goal row.
+    self._tip_body = None
+    if cfg.articulated_compound is not None:
+      from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
+        articulated_body,
+      )
+
+      names = self.object.body_names
+      table = np.array(
+        [
+          [names.index(articulated_body(cfg.articulated_compound, p)) for p in row]
+          for row in goals.tip_points
+        ],
+        dtype=np.int64,
+      )
+      self._goal_tip_body = torch.from_numpy(table)  # host, [G, F]
+      self._tip_body = torch.zeros(n, k, dtype=torch.long, device=dev)
     self._neighbors = cfg.goal_neighbors is not None
     if self._neighbors:
       table = np.load(cfg.goal_neighbors)
@@ -165,7 +183,20 @@ class GraspGoalCommand(InHandReorientCommand):
     self.tip_weights[env_ids] = tip_w
     self.joint_goal[env_ids] = joint_q
     self.joint_weights[env_ids] = joint_w
+    if self._tip_body is not None:
+      self._tip_body[env_ids] = self._goal_tip_body[idx.cpu()].to(self.device)
     self.invalidate_grasp_errors()
+
+  def _object_frame(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per fingertip target the pose of the object body it rides on (the
+    root for rigid objects)."""
+    if self._tip_body is None:
+      return super()._object_frame(n)
+    data = self.object.data
+    idx = self._tip_body.unsqueeze(-1)
+    pos = torch.gather(data.body_link_pos_w, 1, idx.expand(-1, -1, 3))
+    quat = torch.gather(data.body_link_quat_w, 1, idx.expand(-1, -1, 4))
+    return pos, quat
 
   # -- goal ------------------------------------------------------------------
   def _sample_goal_in_world(self, env_ids: torch.Tensor) -> None:
@@ -251,9 +282,8 @@ class GraspGoalCommand(InHandReorientCommand):
     tip_pos, target_pos = self.fingertip_pos_w, self.fingertip_target_pos_w
     target_dir = self.fingertip_target_dir_w
     offset = tip_pos - (target_pos + self.cfg.pad_depth * target_dir)
-    quat = self.object.data.root_link_quat_w.unsqueeze(1).expand(
-      -1, offset.shape[1], -1
-    )
+    _, quat = self._object_frame(offset.shape[1])
+    quat = quat.expand(-1, offset.shape[1], -1)
     rel = tip_pos - target_pos
     cos = (rel * target_dir).sum(-1) / rel.norm(dim=-1).clamp_min(1e-6)
     q = self.robot.data.joint_pos[:, self.finger_joint_index]
@@ -385,6 +415,9 @@ class GraspGoalCommandCfg(InHandReorientCommandCfg):
   # success) a neighbour of the goal reached, skipping the last
   # ``neighbor_recent`` anchors where possible. None: goals from the whole set.
   goal_neighbors: str | None = None
+  # Compound name of an articulated object (compound_objects.ARTICULATIONS):
+  # tip targets then follow the body their part is on. None: the root.
+  articulated_compound: str | None = None
   neighbor_recent: int = 4
   # Episodes ended by these termination terms (failures: a drop, a flick)
   # restart on the same goal; others (time out, the first reset) draw a new
