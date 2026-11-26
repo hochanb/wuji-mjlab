@@ -263,6 +263,16 @@ def build_stage_env_cfg(
     params={**command, **_JOINT_REWARD_PARAMS},
   )
   if joints:
+    # Articulation spring stiffness per env (startup); scale (1, 1) by default,
+    # e.g. env.events.articulation_stiffness.params.scale_range=[1.6,2.4].
+    cfg.events["articulation_stiffness"] = EventTermCfg(
+      func=gmdp.randomize_articulation_stiffness,
+      mode="startup",
+      params={
+        "joint_names": _articulation(joints)["joint_names"],
+        "scale_range": (1.0, 1.0),
+      },
+    )
     # Pressing the articulation (the spray trigger), paid once the object is
     # near its goal pose and the index tip is on its (moving) target.
     cfg.rewards["articulation_press"] = RewardTermCfg(

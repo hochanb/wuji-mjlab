@@ -11,6 +11,7 @@ import mujoco
 import numpy as np
 import torch
 from mjlab.entity import Entity
+from mjlab.managers.event_manager import requires_model_fields
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import quat_apply, quat_error_magnitude, quat_mul
 
@@ -206,6 +207,24 @@ def _object_joints(env, joint_names: str) -> torch.Tensor:
     ("object_joints", joint_names),
     lambda: torch.tensor(obj.find_joints(joint_names)[0], device=env.device),
   )
+
+
+@requires_model_fields("jnt_stiffness")
+def randomize_articulation_stiffness(
+  env, env_ids, joint_names: str, scale_range: tuple[float, float] = (1.0, 1.0)
+) -> None:
+  """Scale the object's articulation spring stiffness per env (one draw per
+  env for all its joints): e.g. (1.6, 2.4) presses about twice as hard, +-20%.
+  The preload against the rest stop (springref) scales with it."""
+  env_ids = resolve_env_ids(env, env_ids)
+  if env_ids.numel() == 0:
+    return
+  obj: Entity = env.scene[_OBJECT.name]
+  joints = obj.indexing.joint_ids[_object_joints(env, joint_names)].long()
+  default = env.sim.get_default_field("jnt_stiffness")[joints]
+  scale = torch.empty(env_ids.numel(), 1, device=env.device).uniform_(*scale_range)
+  grid_env, grid_joint = torch.meshgrid(env_ids.long(), joints, indexing="ij")
+  env.sim.model.jnt_stiffness[grid_env, grid_joint] = default.unsqueeze(0) * scale
 
 
 def articulation_joint_pos(
