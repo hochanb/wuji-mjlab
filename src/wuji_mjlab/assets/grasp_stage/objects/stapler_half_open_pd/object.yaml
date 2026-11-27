@@ -1,3 +1,0 @@
-name: stapler_half_open_pd
-kind: compound
-compound: stapler_half_open_pd  # the stapler opened 7.5 deg, its upper assembly on a spring hinge (compound_objects.ARTICULATIONS)

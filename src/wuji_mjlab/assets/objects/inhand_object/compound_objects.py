@@ -91,7 +91,11 @@ def _rotate_about(parts: list[Part], pivot: np.ndarray, quat) -> list[Part]:
   return out
 
 
-def stapler_parts(open_deg: float = 15.0) -> list[Part]:
+# The stapler lid opening [deg] (front of the upper assembly lifted about the hinge).
+STAPLER_OPEN_DEG = 7.5
+
+
+def stapler_parts(open_deg: float = STAPLER_OPEN_DEG) -> list[Part]:
   """Stapler: base plate, y-axis hinge cylinder, and an upper assembly (outer
   U frame around an inner staple magazine) opened by ``open_deg`` about the
   hinge. Long axis is x; the hinge is at the -x end."""
@@ -134,7 +138,7 @@ def stapler_parts(open_deg: float = 15.0) -> list[Part]:
 
 
 def stapler_fingertip_targets(
-  open_deg: float = 15.0,
+  open_deg: float = STAPLER_OPEN_DEG,
 ) -> tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...]:
   """Fingertip (point, outward direction) targets in the stapler body frame.
 
@@ -162,21 +166,6 @@ def stapler_fingertip_targets(
 def cube_parts() -> list[Part]:
   """The 54 mm / 120 g reorient cube as a single box."""
   return [Part("box", (0.027, 0.027, 0.027), (0.0, 0.0, 0.0), (0.85, 0.55, 0.2, 1.0))]
-
-
-def stapler_half_open_parts() -> list[Part]:
-  """The stapler opened 7.5 deg, half the default."""
-  return stapler_parts(open_deg=7.5)
-
-
-def stapler_pd_parts() -> list[Part]:
-  """The stapler (15 deg open); its upper assembly on a hinge (ARTICULATIONS)."""
-  return stapler_parts()
-
-
-def stapler_half_open_pd_parts() -> list[Part]:
-  """The stapler opened 7.5 deg; its upper assembly on a hinge (ARTICULATIONS)."""
-  return stapler_parts(open_deg=7.5)
 
 
 def spray_parts(
@@ -359,7 +348,6 @@ def iphone18pro_key(parts: list[Part], row: int, col: int) -> Part:
 
 COMPOUND_OBJECTS = {
   "stapler": stapler_parts,
-  "stapler_half_open": stapler_half_open_parts,
   "cube": cube_parts,
   "spray": spray_parts,
   "remocon": remocon_parts,
@@ -368,8 +356,8 @@ COMPOUND_OBJECTS = {
   # The spray with its trigger on a spring-damper slide joint (ARTICULATIONS);
   # rigid everywhere else (grasp synthesis, shapes).
   "spray_pd": spray_parts,
-  "stapler_pd": stapler_pd_parts,
-  "stapler_half_open_pd": stapler_half_open_pd_parts,
+  # The stapler with its upper assembly on a spring hinge (ARTICULATIONS).
+  "stapler_pd": stapler_parts,
 }
 
 
@@ -416,7 +404,7 @@ def _stapler_hinge(open_deg: float) -> PartJoint:
   the hinge cylinder): released at the modelled opening, pressed closed by
   ``open_deg`` (positive about y moves the front down) until the magazine
   meets the base. The spring is preloaded against the open stop (springref
-  2 deg further open): ~0.5 N at the front at rest, ~3-5 N closed."""
+  5 deg further open): ~0.5 N at the front at rest, ~3-5 N closed."""
   hinge = np.asarray(stapler_parts(open_deg)[1].pos, float)
   return PartJoint(
     name="lid",
@@ -438,8 +426,7 @@ def _stapler_hinge(open_deg: float) -> PartJoint:
 # spring is preloaded against the top stop (springref 2 mm above it: ~1 N at
 # rest, ~7 N at the bottom), damped at 2 N s/m.
 ARTICULATIONS: dict[str, tuple[PartJoint, ...]] = {
-  "stapler_pd": (_stapler_hinge(15.0),),
-  "stapler_half_open_pd": (_stapler_hinge(7.5),),
+  "stapler_pd": (_stapler_hinge(STAPLER_OPEN_DEG),),
   "spray_pd": (
     PartJoint(
       name="trigger",

@@ -6,7 +6,7 @@
 # weighted 1 for the fingers touching the stapler. Object frame: the
 # stapler body frame of the env (at the parts' COM).
 # Made with src/tools/stapler_goal (regrasp_make.py, save_goal.py).
-# Object: stapler_half_open (same hand and object pose values, its own geometry).
+# Object: stapler_pd (the stapler with its lid on a spring hinge).
 version: 1
 hand: wuji_hand2_right
 units: {length: m, angle: rad}

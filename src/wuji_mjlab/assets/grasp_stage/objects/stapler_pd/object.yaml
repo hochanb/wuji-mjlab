@@ -1,0 +1,3 @@
+name: stapler_pd
+kind: compound
+compound: stapler_pd  # the stapler, its upper assembly on a spring hinge (compound_objects.ARTICULATIONS)

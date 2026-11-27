@@ -1,0 +1,35 @@
+# stapler_pd (spring-hinged upper assembly): many-to-one curriculum to
+# grasps/goal_regrasp with the stapler's stapler_dex_3k/all grasps as initial
+# states in 5 cumulative stages, nearest object pose to the goal first
+# (src/tools/stapler_goal/make_goal_curriculum.py). The stage sets live in
+# objects/stapler/grasps/stapler_regrasp and are not in git.
+version: 1
+hand: wuji_hand2_right
+encoding: {name: none, dim: 0}
+object_root: ../objects
+stages:
+  - name: stage1
+    objects: [stapler_pd]
+    init_grasps: {stapler_pd: [../stapler/grasps/stapler_regrasp/init_stage1]}
+    goal_grasps: {stapler_pd: [grasps/goal_regrasp]}
+    advance: {after_iterations: 1000}
+  - name: stage2
+    objects: [stapler_pd]
+    init_grasps: {stapler_pd: [../stapler/grasps/stapler_regrasp/init_stage2]}
+    goal_grasps: {stapler_pd: [grasps/goal_regrasp]}
+    advance: {after_iterations: 1000}
+  - name: stage3
+    objects: [stapler_pd]
+    init_grasps: {stapler_pd: [../stapler/grasps/stapler_regrasp/init_stage3]}
+    goal_grasps: {stapler_pd: [grasps/goal_regrasp]}
+    advance: {after_iterations: 1000}
+  - name: stage4
+    objects: [stapler_pd]
+    init_grasps: {stapler_pd: [../stapler/grasps/stapler_regrasp/init_stage4]}
+    goal_grasps: {stapler_pd: [grasps/goal_regrasp]}
+    advance: {after_iterations: 1000}
+  - name: stage5
+    objects: [stapler_pd]
+    init_grasps: {stapler_pd: [../stapler/grasps/stapler_regrasp/init_stage5]}
+    goal_grasps: {stapler_pd: [grasps/goal_regrasp]}
+    advance: {after_iterations: 1000}
