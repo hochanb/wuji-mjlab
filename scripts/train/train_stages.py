@@ -2,6 +2,10 @@
 # Copyright 2026 Wuji Technology Co., Ltd.
 """Train a grasp-stage task with PPO through the stages of a training file.
 
+``--task`` picks the env built for each stage: ``grasp_stage`` (default) or
+``e2e`` (config/wuji_hand2/e2e.py, the grasp-stage env with the e2e changes);
+each logs under its own experiment name.
+
 Each stage gets a freshly built env (``env.close()`` then a new env for the
 next stage's objects and grasps); the policy, optimiser and iteration count
 carry over, and a checkpoint is written at every stage switch. All stages
@@ -18,7 +22,8 @@ stages before the checkpoint's iteration are skipped; logs go to a new run).
 
 Usage:
   CUDA_VISIBLE_DEVICES=0 pixi run train-stages \\
-    [--training <training.yaml>] [--gpu-ids 0,1] [--wrist] \\
+    [--task grasp_stage|e2e] [--training <training.yaml>] [--gpu-ids 0,1] \\
+    [--wrist] \\
     [env.<path>=<value> ...] [agent.<path>=<value> ...]
 """
 
@@ -42,6 +47,8 @@ from mjlab.tasks.registry import load_rl_cfg
 from mjlab.utils.os import dump_yaml
 from mjlab.utils.torch import configure_torch_backends
 from wuji_mjlab.rl.runner import WujiOnPolicyRunner
+from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import TASK as E2E_TASK
+from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
   EXAMPLE_TRAINING,
   build_stage_env_cfg,
@@ -54,7 +61,11 @@ from wuji_mjlab.tasks.reorient.grasp_stage.schema import (
 )
 from wuji_mjlab.utils.override_utils import apply_overrides
 
-TASK = "WujiHand2_GraspStage_50Hz"
+# --task: (registered task id for the agent cfg, per-stage env cfg builder).
+TASKS = {
+  "grasp_stage": ("WujiHand2_GraspStage_50Hz", build_stage_env_cfg),
+  "e2e": (E2E_TASK, build_e2e_env_cfg),
+}
 
 
 def _sha256(path: Path) -> str:
@@ -99,6 +110,7 @@ def _train(
   resume: str | None = None,
   max_stages: int | None = None,
   glove: bool = False,
+  task: str = "grasp_stage",
 ) -> None:
   """Run every stage on this process's device (one call per GPU worker).
   With ``resume`` (a checkpoint of this training), continue from the
@@ -130,7 +142,7 @@ def _train(
       break
     stages_run += 1
     iterations = int(ends[i] - max(start_it, ends[i] - stage.advance_after_iterations))
-    env_cfg = build_stage_env_cfg(training, i, wrist=wrist, glove=glove)
+    env_cfg = TASKS[task][1](training, i, wrist=wrist, glove=glove)
     apply_overrides({"env": env_cfg}, env_overrides)
     env_cfg.seed = agent_cfg.seed + i
     if rank == 0:
@@ -182,6 +194,7 @@ def _train(
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+  parser.add_argument("--task", choices=sorted(TASKS), default="grasp_stage")
   parser.add_argument("--training", default=str(EXAMPLE_TRAINING))
   parser.add_argument(
     "--gpu-ids",
@@ -221,7 +234,7 @@ def main() -> None:
   wrist = args.wrist
 
   training = load_training(args.training)  # validates every stage up front
-  agent_cfg = load_rl_cfg(TASK)
+  agent_cfg = load_rl_cfg(TASKS[args.task][0])
   agent_cfg.logger = "tensorboard"
   agent_cfg.upload_model = False
   apply_overrides({"agent": agent_cfg}, agent_overrides)
@@ -263,6 +276,7 @@ def main() -> None:
   dump_yaml(
     log_dir / "params" / "launch.yaml",
     {
+      "task": args.task,
       "wrist": wrist,
       "glove": args.glove,
       "process_per_stage": args.process_per_stage,
@@ -271,7 +285,8 @@ def main() -> None:
     },
   )
   print(
-    f"[INFO] {len(training.stages)} stage(s), {training.total_iterations} "
+    f"[INFO] task {args.task}, {len(training.stages)} stage(s), "
+    f"{training.total_iterations} "
     f"iterations, wrist {'actuated' if wrist else 'fixed'}, "
     f"{'glove' if args.glove else 'bare hand'}, "
     f"GPUs {gpu_ids or 'default'}, logging to {log_dir}"
@@ -287,6 +302,7 @@ def main() -> None:
       resume,
       max_stages,
       args.glove,
+      args.task,
     )
     if not args.process_per_stage and (gpu_ids is None or len(gpu_ids) == 1):
       if gpu_ids:

@@ -477,3 +477,18 @@ register_mjlab_task(
   rl_cfg=_wrist_rl_cfg("wuji_grasp_stage_hand2", "GraspStage_Hand2_50Hz"),
   runner_cls=WujiOnPolicyRunner,
 )
+
+
+# E2E task: the grasp-stage env with the e2e changes (e2e.py); trained through
+# the stages of a grasp-stage training file (train_stages.py --task e2e).
+from .e2e import EXPERIMENT_NAME as _E2E_EXPERIMENT  # noqa: E402
+from .e2e import TASK as _E2E_TASK  # noqa: E402
+from .e2e import example_e2e_env_cfg  # noqa: E402
+
+register_mjlab_task(
+  task_id=_E2E_TASK,
+  env_cfg=example_e2e_env_cfg(),
+  play_env_cfg=example_e2e_env_cfg(play=True),
+  rl_cfg=_wrist_rl_cfg(_E2E_EXPERIMENT, "E2E_Hand2_50Hz"),
+  runner_cls=WujiOnPolicyRunner,
+)
