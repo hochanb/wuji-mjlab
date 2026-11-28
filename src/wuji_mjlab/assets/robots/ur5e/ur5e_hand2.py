@@ -18,7 +18,7 @@ clear of the arm's base.
 from __future__ import annotations
 
 import math
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 import mujoco
@@ -48,6 +48,38 @@ HAND_PREFIX = "hand/"
 # below the hand, starting 25 cm in front of the arm's base.
 UR5E_TABLE_SIZE = (0.35, 0.4, 0.1)  # half extents [m]: 70 x 80 cm, 20 cm high
 UR5E_TABLE_POS = (-0.6, -0.15, 0.1)
+
+
+# Visual mesh decimation: vertex clustering on a 1 mm grid takes the Menagerie
+# meshes from ~360k to ~37k vertices (each link's merged visual stays far
+# below the 65,535 vertices a viewer mesh can index). The arm's inertias are
+# given explicitly and its collisions are primitives, so only visuals change.
+UR5E_MESH_CELL = 0.001
+
+
+def _cluster_obj(path: Path, cell: float) -> bytes:
+  import trimesh
+
+  mesh = trimesh.load(path, force="mesh")
+  q = np.round(mesh.vertices / cell).astype(np.int64)
+  _, first, inverse = np.unique(q, axis=0, return_index=True, return_inverse=True)
+  faces = inverse.reshape(-1)[mesh.faces]
+  keep = (
+    (faces[:, 0] != faces[:, 1])
+    & (faces[:, 1] != faces[:, 2])
+    & (faces[:, 0] != faces[:, 2])
+  )
+  out = trimesh.Trimesh(mesh.vertices[first], faces[keep], process=True)
+  return out.export(file_type="obj", include_normals=False).encode()
+
+
+@lru_cache(maxsize=1)
+def _mesh_assets(meshdir: str) -> dict[str, bytes]:
+  """The UR5e meshes (decimated, UR5E_MESH_CELL) keyed as the spec loads them."""
+  return {
+    f"{meshdir}/{f.name}": _cluster_obj(f, UR5E_MESH_CELL)
+    for f in sorted((UR5E_XML.parent / meshdir).glob("*.obj"))
+  }
 
 
 def _qmul(a, b) -> np.ndarray:
@@ -87,6 +119,9 @@ def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
   ``hand/``), keyframe ``home`` = ``UR5E_HOME`` with the hand at 0, and
   (``table``) the table under the hand."""
   ur = mujoco.MjSpec.from_file(str(UR5E_XML))
+  # Mesh bytes in the spec, so the meshes load wherever the spec is attached
+  # (mjlab's scene, the mocap wrapper) and not only next to ur5e.xml.
+  ur.assets = dict(_mesh_assets(ur.meshdir))
   if table:
     ur.worldbody.add_geom(
       name="table",
@@ -94,6 +129,11 @@ def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
       size=list(UR5E_TABLE_SIZE),
       pos=list(UR5E_TABLE_POS),
       rgba=[0.55, 0.4, 0.28, 1.0],
+      # A hard table: its contact parameters win over the objects' soft ones
+      # (priority), which otherwise let a resting spray sink ~4.5 mm.
+      priority=1,
+      solref=[0.01, 1.0],
+      solimp=[0.95, 0.99, 0.001, 0.5, 2.0],
     )
   for key in list(ur.keys):  # Menagerie's arm-only keyframe; ``home`` below
     ur.delete(key)
@@ -117,3 +157,34 @@ def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
     ctrl[i] = qpos[model.jnt_qposadr[j]]
   ur.add_key(name="home", qpos=qpos, ctrl=ctrl)
   return ur
+
+
+def _entity_spec(table: bool = True) -> mujoco.MjSpec:
+  spec = get_ur5e_hand2_spec(table=table)
+  for key in list(spec.keys):  # the entity's init state is its keyframe
+    spec.delete(key)
+  return spec
+
+
+def get_ur5e_hand2_cfg(table: bool = True):
+  """mjlab EntityCfg of the UR5e with the Wuji Hand 2 (and ``table``): fixed
+  base (mjlab wraps it in a mocap body), starting at ``UR5E_HOME`` with the
+  hand open (all hand joints 0); the arm and hand keep their XML position
+  actuators."""
+  from mjlab.actuator import XmlActuatorCfg
+  from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
+
+  return EntityCfg(
+    init_state=EntityCfg.InitialStateCfg(
+      joint_pos={
+        **dict(zip(UR5E_ARM_JOINTS, UR5E_HOME, strict=True)),
+        r".*_finger\d_joint\d": 0.0,  # the hand (entity joint names drop "hand/")
+      },
+      joint_vel={".*": 0.0},
+    ),
+    spec_fn=partial(_entity_spec, table),
+    articulation=EntityArticulationInfoCfg(
+      actuators=(XmlActuatorCfg(target_names_expr=(".*",)),),
+      soft_joint_pos_limit_factor=0.95,
+    ),
+  )
