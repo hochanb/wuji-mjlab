@@ -560,3 +560,26 @@ def build_e2e_ur5e_pickup_stage_env_cfg(
     raise ValueError("e2e ur5e: --wrist and --glove do not apply")
   (obj,) = training.stages[stage_index].objects
   return build_e2e_ur5e_env_cfg(obj.compound, play=play, task="pickup")
+
+
+def build_e2e_ur5e_pregrasp_stage_env_cfg(
+  training,
+  stage_index: int,
+  play: bool = False,
+  wrist: bool = False,
+  glove: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """The full task from a pre-grasp start (pick up, then the goal grasp, the
+  goal pose and the press) for one stage of a training file (train_stages.py
+  --task e2e_ur5e_pregrasp): its object and goal grasp set; its initial
+  grasp sets are not used."""
+  if wrist or glove:
+    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  stage = training.stages[stage_index]
+  (obj,) = stage.objects
+  goals = stage.goal_set_folders[obj.name]
+  if len(goals) != 1:
+    raise ValueError(f"e2e ur5e: one goal grasp set per stage, got {len(goals)}")
+  return build_e2e_ur5e_env_cfg(
+    obj.compound, play=play, goal_grasp=str(goals[0]), start="pregrasp"
+  )

@@ -5,8 +5,9 @@
 ``--task`` picks the env built for each stage: ``grasp_stage`` (default),
 ``e2e`` (config/wuji_hand2/e2e.py, the grasp-stage env with the e2e changes)
 ``e2e_ur5e`` (config/wuji_hand2/e2e_ur5e.py, the hand on a UR5e holding
-the stage's object) or ``e2e_ur5e_pickup`` (the same, picking the object up
-off the table only); each task id logs under its own experiment name.
+the stage's object), ``e2e_ur5e_pickup`` (the same, picking the object up
+off the table only) or ``e2e_ur5e_pregrasp`` (picking it up, then the full
+task); each task id logs under its own experiment name.
 
 Each stage gets a freshly built env (``env.close()`` then a new env for the
 next stage's objects and grasps); the policy, optimiser and iteration count
@@ -54,6 +55,7 @@ from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import TASK as E2E_UR5E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import (
   build_e2e_ur5e_pickup_stage_env_cfg,
+  build_e2e_ur5e_pregrasp_stage_env_cfg,
   build_e2e_ur5e_stage_env_cfg,
 )
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
@@ -74,6 +76,7 @@ TASKS = {
   "e2e": (E2E_TASK, build_e2e_env_cfg),
   "e2e_ur5e": (E2E_UR5E_TASK, build_e2e_ur5e_stage_env_cfg),
   "e2e_ur5e_pickup": (E2E_UR5E_TASK, build_e2e_ur5e_pickup_stage_env_cfg),
+  "e2e_ur5e_pregrasp": (E2E_UR5E_TASK, build_e2e_ur5e_pregrasp_stage_env_cfg),
 }
 
 
