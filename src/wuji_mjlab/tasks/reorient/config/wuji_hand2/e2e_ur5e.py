@@ -20,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.envs.mdp.terminations import nan_detection
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
@@ -287,6 +288,10 @@ def build_e2e_ur5e_env_cfg(
 
   terminations = {
     "time_out": TerminationTermCfg(func=mdp.time_out, time_out=True),
+    # Solver blow-ups: NaN / Inf in the physics state, or the object flying
+    # off; the env is reset before its observations are read.
+    "nan_guard": TerminationTermCfg(func=nan_detection),
+    "object_too_fast": TerminationTermCfg(func=emdp.object_too_fast),
     "object_dropped": TerminationTermCfg(
       func=emdp.object_below, params={"height": DROP_HEIGHT}
     ),

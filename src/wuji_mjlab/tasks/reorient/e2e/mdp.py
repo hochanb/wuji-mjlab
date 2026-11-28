@@ -714,3 +714,16 @@ def reset_held_at_home(
   quat = quat_mul(palm_quat, gquat)
   obj.write_root_link_pose_to_sim(torch.cat((pos, quat), -1), env_ids=env_ids)
   obj.write_root_link_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)
+
+
+def object_too_fast(
+  env,
+  max_lin_vel: float = 3.0,
+  max_ang_vel: float = 50.0,
+  object_cfg: SceneEntityCfg = _OBJECT,
+) -> torch.Tensor:
+  """The object moving implausibly fast [m/s, rad/s] (a solver blow-up)."""
+  obj: Entity = env.scene[object_cfg.name]
+  lin = obj.data.root_link_lin_vel_w.norm(dim=-1)
+  ang = obj.data.root_link_ang_vel_w.norm(dim=-1)
+  return (lin > max_lin_vel) | (ang > max_ang_vel) | ~torch.isfinite(lin + ang)
