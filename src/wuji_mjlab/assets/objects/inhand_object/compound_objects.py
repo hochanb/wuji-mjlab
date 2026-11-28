@@ -193,7 +193,7 @@ def remocon_parts(
   thickness: float = 0.018,
   key: float = 0.009,
   pitch: float = 0.012,
-  key_height: float = 0.0015,
+  key_height: float = 0.003,
   grid_x: float = -0.015,
   power_inset: float = 0.02,
   power_key: float = 0.014,
@@ -201,7 +201,7 @@ def remocon_parts(
 ) -> list[Part]:
   """Remote control: a slab (10.7 x 4.5 x 1.8 cm before ``scale``; 13.3 x
   5.6 x 2.25 cm at 1.25; long axis x, top end +x, buttons +z) with a 3 x 4
-  grid of square keys (9 mm, 1.5 mm proud, 12 mm pitch before ``scale``; 3
+  grid of square keys (9 mm, 3 mm proud, 12 mm pitch before ``scale``; 3
   across, 4 along the length) centred across the width at ``grid_x`` and a
   power key (``power_key`` across, 14 mm before ``scale``) ``power_inset`` below
   the top end. ``scale`` multiplies every
@@ -237,7 +237,9 @@ def remocon_parts(
 _CYL_ALONG_X = (float(np.cos(np.pi / 4)), 0.0, float(np.sin(np.pi / 4)), 0.0)
 
 # Flashlight (long axis x, head at +x): body tube, a slightly thicker head and a
-# thin flat slide switch on the body's +z side, a little towards the head.
+# rocker switch on the body's +z side, a little towards the head: a bezel on
+# the body and a rocker on it, tilted FLASHLIGHT_ROCKER_DEG front end up (off);
+# pressing the front end rocks it over to the other side (on, ARTICULATIONS).
 FLASHLIGHT_SCALE = 1.2 * 1.25  # on the 2.6 cm x 11 cm body below
 FLASHLIGHT_BODY_RADIUS = 0.013 * FLASHLIGHT_SCALE  # 3.9 cm diameter
 # The body's front end (where the head attaches) is fixed; its tail quarter is
@@ -250,17 +252,40 @@ FLASHLIGHT_HEAD_HALF_LENGTH = (
 )  # 3.4 cm long (3/4 length)
 FLASHLIGHT_SWITCH_SCALE = 1.5  # on the switch at FLASHLIGHT_SCALE
 FLASHLIGHT_SWITCH_HALF = tuple(
-  h * FLASHLIGHT_SCALE * FLASHLIGHT_SWITCH_SCALE for h in (0.006, 0.004, 0.0015)
-)  # 2.7 x 1.8 x 0.675 cm
+  h * FLASHLIGHT_SCALE * FLASHLIGHT_SWITCH_SCALE for h in (0.006, 0.004)
+) + (0.0025,)  # rocker 2.7 x 1.8 x 0.5 cm
+FLASHLIGHT_BEZEL_HALF = (
+  FLASHLIGHT_SWITCH_HALF[0] + 0.001,
+  FLASHLIGHT_SWITCH_HALF[1] + 0.001,
+  0.0015,
+)  # 2.9 x 2.0 x 0.3 cm
+FLASHLIGHT_ROCKER_DEG = 10.0  # each way from flat
 FLASHLIGHT_SWITCH_X = (
   0.015 * FLASHLIGHT_SCALE
 )  # switch centre (x = 0: uncut body middle)
 
 
+def flashlight_rocker_pivot() -> np.ndarray:
+  """The rocker's pivot (parts frame): the bezel's top centre."""
+  return np.array(
+    [FLASHLIGHT_SWITCH_X, 0.0, FLASHLIGHT_BODY_RADIUS + 2 * FLASHLIGHT_BEZEL_HALF[2]]
+  )
+
+
 def flashlight_parts() -> list[Part]:
-  """Flashlight: body cylinder, thicker head cylinder at +x, slide switch on +z."""
+  """Flashlight: body cylinder, thicker head cylinder at +x, rocker switch
+  (bezel, rocker) on +z."""
   body_r, body_hl = FLASHLIGHT_BODY_RADIUS, FLASHLIGHT_BODY_HALF_LENGTH
-  sx, sy, sz = FLASHLIGHT_SWITCH_HALF
+  sz = FLASHLIGHT_SWITCH_HALF[2]
+  pivot = flashlight_rocker_pivot()
+  rocker = Part(
+    "box",
+    FLASHLIGHT_SWITCH_HALF,
+    tuple((pivot + (0, 0, sz)).tolist()),
+    (0.9, 0.35, 0.05, 1.0),
+  )
+  half = np.radians(-FLASHLIGHT_ROCKER_DEG) / 2  # front (+x) end up
+  tilt = (float(np.cos(half)), 0.0, float(np.sin(half)), 0.0)
   return [
     Part(
       "cylinder",
@@ -278,10 +303,11 @@ def flashlight_parts() -> list[Part]:
     ),
     Part(
       "box",
-      (sx, sy, sz),
-      (FLASHLIGHT_SWITCH_X, 0.0, body_r + sz),
-      (0.9, 0.35, 0.05, 1.0),
+      FLASHLIGHT_BEZEL_HALF,
+      (FLASHLIGHT_SWITCH_X, 0.0, body_r + FLASHLIGHT_BEZEL_HALF[2]),
+      (0.1, 0.1, 0.1, 1.0),
     ),
+    *_rotate_about([rocker], pivot, tilt),
   ]
 
 
@@ -346,6 +372,42 @@ def iphone18pro_key(parts: list[Part], row: int, col: int) -> Part:
   return parts[1 + (4 - row) * 3 + (3 - col)]
 
 
+# Cutter knife (long axis x, blade end +x, flat faces +-z, slider on the +z
+# face): a 15 x 2.8 x 1.5 cm handle, an 18 mm snap-off blade (1 mm thick for
+# contacts, 9 cm long) inside it with its tip at the handle's front end, and a
+# slider tab on the face carrying the blade (CUTTER_TRAVEL out of the front,
+# ARTICULATIONS).
+CUTTER_HALF = (0.075, 0.014, 0.0075)
+CUTTER_BLADE_HALF = (0.045, 0.009, 0.0005)
+CUTTER_SLIDER_HALF = (0.012, 0.006, 0.0025)
+CUTTER_SLIDER_X = -0.03  # slider centre with the blade retracted
+CUTTER_TRAVEL = 0.05
+STEEL_DENSITY = 7850.0
+
+
+def cutter_parts() -> list[Part]:
+  """Cutter knife: handle, blade (retracted) and slider tab."""
+  hx, _, hz = CUTTER_HALF
+  bx = CUTTER_BLADE_HALF[0]
+  sz = CUTTER_SLIDER_HALF[2]
+  return [
+    Part("box", CUTTER_HALF, (0.0, 0.0, 0.0), (0.95, 0.72, 0.08, 1.0)),
+    Part(
+      "box",
+      CUTTER_BLADE_HALF,
+      (hx - bx, 0.0, 0.0),
+      (0.8, 0.82, 0.85, 1.0),
+      density=STEEL_DENSITY,
+    ),
+    Part(
+      "box",
+      CUTTER_SLIDER_HALF,
+      (CUTTER_SLIDER_X, 0.0, hz + sz),
+      (0.2, 0.2, 0.22, 1.0),
+    ),
+  ]
+
+
 COMPOUND_OBJECTS = {
   "stapler": stapler_parts,
   "cube": cube_parts,
@@ -358,6 +420,12 @@ COMPOUND_OBJECTS = {
   "spray_pd": spray_parts,
   # The stapler with its upper assembly on a spring hinge (ARTICULATIONS).
   "stapler_pd": stapler_parts,
+  # Every key on a spring slide; the push switch on a spring slide.
+  "remocon_pd": remocon_parts,
+  "flashlight_pd": flashlight_parts,
+  "cutter": cutter_parts,
+  # The blade and slider on a friction slide (stays where it is pushed).
+  "cutter_pd": cutter_parts,
 }
 
 
@@ -376,6 +444,8 @@ class PartJoint:
   stiffness: float = 500.0
   damping: float = 2.0
   springref: float = 0.0
+  # Dry friction [N or N m]: a part with no spring stays where it is pushed.
+  frictionloss: float = 0.0
   # Added inertia [kg or kg m^2] and stiff limits: a light part on the default
   # limit parameters sinks millimetres past its stops at the training
   # timestep (0.01 s); with these it stays within ~0.3 mm up to 10 N.
@@ -422,6 +492,34 @@ def _stapler_hinge(open_deg: float) -> PartJoint:
   )
 
 
+# Remote control keys (the 12 grid keys and the power key): 2 mm of travel
+# (of their 3.75 mm above the case), spring preloaded against the top stop
+# (springref 1 mm above it: ~0.5 N at rest, ~1.5 N at the bottom).
+REMOCON_KEY_TRAVEL = 0.002
+
+
+def _remocon_keys() -> tuple[PartJoint, ...]:
+  names = [f"key_r{row}c{col}" for row in range(4) for col in range(3)] + ["power"]
+  return tuple(
+    PartJoint(
+      name=name,
+      parts=(i + 1,),
+      kind="slide",
+      axis=(0.0, 0.0, 1.0),
+      range=(-REMOCON_KEY_TRAVEL, 0.0),
+      stiffness=500.0,
+      damping=2.0,
+      springref=0.001,
+      press_finger=0,  # the thumb
+    )
+    for i, name in enumerate(names)
+  )
+
+
+# Flashlight rocker: a hinge across the body (y) at the bezel's top centre,
+# from front end up (off) to front end down (on), 2 x FLASHLIGHT_ROCKER_DEG.
+# No spring; dry friction holds either side (0.02 N m: ~1.5 N at an end).
+
 # Spray trigger: 12 mm of travel down the can's axis (of its 18.75 mm); the
 # spring is preloaded against the top stop (springref 2 mm above it: ~1 N at
 # rest, ~7 N at the bottom), damped at 2 N s/m.
@@ -437,6 +535,40 @@ ARTICULATIONS: dict[str, tuple[PartJoint, ...]] = {
       stiffness=500.0,
       damping=2.0,
       springref=0.002,
+    ),
+  ),
+  "remocon_pd": _remocon_keys(),
+  "flashlight_pd": (
+    PartJoint(
+      name="switch",
+      parts=(3,),
+      kind="hinge",
+      axis=(0.0, 1.0, 0.0),
+      range=(0.0, float(np.radians(2 * FLASHLIGHT_ROCKER_DEG))),
+      stiffness=0.0,
+      damping=0.002,
+      frictionloss=0.02,
+      armature=0.0005,
+      anchor=tuple(flashlight_rocker_pivot().tolist()),
+      rest_end="lower",
+      press_finger=0,  # the thumb
+    ),
+  ),
+  # Cutter: the slider pushes the blade CUTTER_TRAVEL out of the front; no
+  # spring, dry friction holds it (1 N against ~0.13 N of blade weight).
+  # Heavier damping would soften the end stops (implicit damping).
+  "cutter_pd": (
+    PartJoint(
+      name="slider",
+      parts=(1, 2),
+      kind="slide",
+      axis=(1.0, 0.0, 0.0),
+      range=(0.0, CUTTER_TRAVEL),
+      stiffness=0.0,
+      damping=2.0,
+      frictionloss=1.0,
+      rest_end="lower",
+      press_finger=0,  # the thumb on the slider
     ),
   ),
 }
@@ -498,6 +630,7 @@ def compound_spec(name: str) -> mujoco.MjSpec:
       stiffness=joint.stiffness,
       springref=joint.springref,
       damping=joint.damping,
+      frictionloss=joint.frictionloss,
       armature=joint.armature,
       solimp_limit=list(joint.solimp_limit),
     )
