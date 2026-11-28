@@ -331,9 +331,10 @@ def build_e2e_ur5e_env_cfg(
       azimuth=200.0,
     ),
     sim=SimulationCfg(
-      # Random actions peak at ~40 contacts / ~110 constraints per world.
-      nconmax=96,
-      njmax=512,
+      # Random actions peak at ~40 contacts / ~110 constraints per world; these
+      # bounds keep 16384 envs at ~28 GiB (96 / 512: ~41 GiB).
+      nconmax=64,
+      njmax=256,
       mujoco=MujocoCfg(
         timestep=0.005,
         iterations=10,
