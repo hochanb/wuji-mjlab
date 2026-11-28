@@ -505,6 +505,14 @@ register_mjlab_task(
   task_id=_E2E_UR5E_TASK,
   env_cfg=build_e2e_ur5e_env_cfg(),
   play_env_cfg=build_e2e_ur5e_env_cfg(play=True),
-  rl_cfg=_wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "E2E_UR5e_Hand2_50Hz"),
+  # Short rollouts (16 steps, 8 minibatches): on the cube g2g runs they beat
+  # 100-step rollouts at equal samples and time.
+  rl_cfg=replace(
+    _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "E2E_UR5e_Hand2_50Hz"),
+    num_steps_per_env=16,
+    algorithm=replace(
+      _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "").algorithm, num_mini_batches=8
+    ),
+  ),
   runner_cls=WujiOnPolicyRunner,
 )

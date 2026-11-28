@@ -341,14 +341,14 @@ def build_e2e_ur5e_env_cfg(
       nconmax=64,
       njmax=256,
       mujoco=MujocoCfg(
-        timestep=0.005,
+        timestep=0.01,  # the grasp stage's stepping (0.01 s x 2 per action)
         iterations=10,
         ls_iterations=20,
         impratio=10,
         cone="elliptic",
       ),
     ),
-    decimation=4,  # 50 Hz
+    decimation=2,  # 50 Hz
     episode_length_s=10.0,
   )
 
