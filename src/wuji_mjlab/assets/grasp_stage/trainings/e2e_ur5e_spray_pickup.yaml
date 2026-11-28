@@ -1,0 +1,13 @@
+# E2E on the UR5e, pick-up only (spray_pd): the object on the table, the hand
+# placed near it by IK (pre-grasp start); pick it up and hold it 1 s
+# (train_stages.py --task e2e_ur5e_pickup; the grasp sets below are unused).
+version: 1
+hand: wuji_hand2_right
+encoding: {name: none, dim: 0}
+object_root: ../objects
+stages:
+  - name: pickup
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/goal_trigger]}
+    goal_grasps: {spray_pd: [grasps/goal_trigger]}
+    advance: {after_iterations: 5000}

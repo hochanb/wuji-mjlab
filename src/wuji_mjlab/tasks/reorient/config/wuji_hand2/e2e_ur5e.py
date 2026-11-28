@@ -164,7 +164,21 @@ REWARD_WEIGHTS = {
   "object_push": -10.0,  # per metre pushed before the grasp
   "arm_object": -1.0,
   "hand_self": -0.5,
+  "pickup_success": 50.0,  # task="pickup": once, on success
 }
+# task="pickup": success once grasped and held this many more steps (1 s);
+# the goal terms and observations it leaves out.
+PICKUP_HOLD_STEPS = 50
+GOAL_REWARDS = (
+  "wrist_position",
+  "wrist_orientation",
+  "grasp_tip",
+  "grasp_joint",
+  "object_position",
+  "object_orientation",
+  "press",
+)
+GOAL_OBSERVATIONS = ("goal_pose", "wrist_target", "tip_error", "joint_goal")
 
 
 def build_e2e_ur5e_env_cfg(
@@ -174,12 +188,20 @@ def build_e2e_ur5e_env_cfg(
   init_grasps: tuple[str, ...] | None = None,
   goal_grasp: str | None = None,
   start: str = "held",
+  task: str = "full",
 ) -> ManagerBasedRlEnvCfg:
   """The env for ``object_name``: starting grasps ``init_grasps`` (grasp
   set folders; default INIT_GRASPS) and the goal grasp set ``goal_grasp``
   (default GOAL_GRASPS). ``start``: "held" (the arm at home holding the
   object) or "pregrasp" (the object on the table, the hand placed near it by
-  IK, PREGRASP)."""
+  IK, PREGRASP). ``task``: "full" (goal grasp, goal pose, press) or
+  "pickup" (pick the object up only, from a pre-grasp start: the pick-up
+  rewards and penalties; success once it has stayed grasped for
+  PICKUP_HOLD_STEPS)."""
+  if task not in ("full", "pickup"):
+    raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup')")
+  if task == "pickup":
+    start = "pregrasp"
   if start not in ("held", "pregrasp"):
     raise ValueError(f"e2e ur5e: start {start!r} not in ('held', 'pregrasp')")
   if object_name not in OBJECTS:
@@ -429,6 +451,24 @@ def build_e2e_ur5e_env_cfg(
     "hand_far": TerminationTermCfg(func=emdp.hand_far, params=goal),
   }
 
+  if task == "pickup":
+    # Pick up only: no goal grasp / pose / press terms or observations; a
+    # success bonus and termination once grasped for PICKUP_HOLD_STEPS.
+    for k in GOAL_REWARDS:
+      rewards.pop(k)
+    for group in observations.values():
+      for k in GOAL_OBSERVATIONS:
+        group.terms.pop(k)
+    rewards["pickup_success"] = RewardTermCfg(
+      func=emdp.pickup_success,
+      weight=w["pickup_success"],
+      params={**goal, "hold_steps": PICKUP_HOLD_STEPS},
+    )
+    terminations["pickup_success"] = TerminationTermCfg(
+      func=emdp.pickup_success, params={**goal, "hold_steps": PICKUP_HOLD_STEPS}
+    )
+    commands["object_goal"].debug_vis = False
+
   robot = get_ur5e_hand2_cfg(table=True)
   robot.init_state.joint_pos = {
     k: v for k, v in robot.init_state.joint_pos.items() if "finger" not in k
@@ -504,3 +544,19 @@ def build_e2e_ur5e_stage_env_cfg(
     init_grasps=tuple(str(f) for f in stage.init_set_folders[obj.name]),
     goal_grasp=str(goals[0]),
   )
+
+
+def build_e2e_ur5e_pickup_stage_env_cfg(
+  training,
+  stage_index: int,
+  play: bool = False,
+  wrist: bool = False,
+  glove: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """The pick-up-only env for one stage of a training file (train_stages.py
+  --task e2e_ur5e_pickup): the stage's object from a pre-grasp start; its
+  grasp sets are not used."""
+  if wrist or glove:
+    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  (obj,) = training.stages[stage_index].objects
+  return build_e2e_ur5e_env_cfg(obj.compound, play=play, task="pickup")

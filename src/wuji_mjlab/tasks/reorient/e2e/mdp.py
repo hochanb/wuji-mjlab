@@ -1053,6 +1053,7 @@ class PickupState:
     self.grasped = torch.full((n,), start_grasped, dtype=torch.bool, device=dev)
     self.grasped_now = torch.zeros(n, dtype=torch.bool, device=dev)
     self.hold = torch.zeros(n, dtype=torch.long, device=dev)
+    self.since_grasp = torch.zeros(n, dtype=torch.long, device=dev)
     self.spawn_pos = torch.zeros(n, 3, device=dev)
     self.sdf = torch.zeros(n, self.kp_weight.shape[0], device=dev)
     self._step = -1
@@ -1061,6 +1062,7 @@ class PickupState:
     self.grasped[env_ids] = self.start_grasped
     self.grasped_now[env_ids] = False
     self.hold[env_ids] = 0
+    self.since_grasp[env_ids] = 0
     spawn = self.cmd._env.__dict__.get("_e2e_spawn_pos")
     self.spawn_pos[env_ids] = (
       spawn[env_ids]
@@ -1109,6 +1111,7 @@ class PickupState:
     self.hold = torch.where(~touching_table & held, self.hold + 1, 0)
     newly = ~self.grasped & (self.hold >= GRASP_HOLD_STEPS)
     self.grasped_now = newly
+    self.since_grasp = torch.where(self.grasped, self.since_grasp + 1, 0)
     self.grasped |= newly
     ids = (~self.grasped).nonzero().squeeze(-1)
     if ids.numel():
@@ -1230,3 +1233,12 @@ def hand_far(
   [m] from the object."""
   pu = _pickup(env, command_name)
   return ~pu.grasped & (pu.sdf.amin(-1) > max_distance)
+
+
+def pickup_success(
+  env, command_name: str = "object_goal", hold_steps: int = 50
+) -> torch.Tensor:
+  """Grasped and still held (not back on the table: that ends the episode as
+  dropped_after_grasp) for ``hold_steps`` more steps (pick-up-only task)."""
+  pu = _pickup(env, command_name)
+  return pu.grasped & (pu.since_grasp >= hold_steps)
