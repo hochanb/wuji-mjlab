@@ -507,15 +507,36 @@ def grasp_tip(env, command_name: str = "object_goal") -> torch.Tensor:
 
 
 def grasp_joint(
-  env, command_name: str = "object_goal", scale: float = 0.6, gate_floor: float = 0.3
+  env,
+  command_name: str = "object_goal",
+  scale: float = 0.6,
+  gate_floor: float = 0.3,
+  joint_importance: tuple[float, ...] = (1.0, 1.0, 0.5, 0.3),
+  joint_reduce: str = "max",
 ) -> torch.Tensor:
-  """Stage 3a: the hand shape (each finger's largest joint error), gated by
-  the wrist pose (``gate_floor`` always paid)."""
+  """Stage 3a: the hand shape, gated by the wrist pose (``gate_floor`` always
+  paid). As the grasp stage's ``grasp_joint_proximity``: joint errors scaled
+  by ``joint_importance`` (base first); ``"max"``: per finger exp(-max /
+  scale), w_joint-weighted mean over fingers; ``"mean"``: the
+  w_joint * importance weighted mean over every joint of exp(-e / scale)."""
   cmd = _cmd(env, command_name)
   pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
   gate = gate_floor + (1.0 - gate_floor) * pos_gate * ori_gate
-  per_finger = torch.exp(-cmd.joint_errors().amax(-1) / scale)
-  return gate * _weighted_mean(per_finger, cmd.joint_weights)
+  err = cmd.joint_errors()  # [N, F, J]
+  importance = torch.tensor(joint_importance, dtype=err.dtype, device=err.device)
+  if importance.shape[0] != err.shape[-1]:
+    raise ValueError(
+      f"joint_importance has {importance.shape[0]} values, fingers have "
+      f"{err.shape[-1]} joints"
+    )
+  if joint_reduce == "max":
+    per_finger = torch.exp(-(err * importance).amax(-1) / scale)
+    return gate * _weighted_mean(per_finger, cmd.joint_weights)
+  if joint_reduce != "mean":
+    raise ValueError(f"joint_reduce must be 'max' or 'mean', got {joint_reduce!r}")
+  weights = cmd.joint_weights.unsqueeze(-1) * importance
+  per_joint = torch.exp(-err / scale)
+  return gate * _weighted_mean(per_joint.flatten(1), weights.flatten(1))
 
 
 def _grasp_gate(cmd: E2EGoalCommand) -> torch.Tensor:
@@ -524,23 +545,30 @@ def _grasp_gate(cmd: E2EGoalCommand) -> torch.Tensor:
 
 
 def object_goal_position(
-  env, command_name: str = "object_goal", bound: float = 0.01, margin: float = 0.3
+  env,
+  command_name: str = "object_goal",
+  bound: float = 0.01,
+  margin: float = 0.3,
+  gated: bool = False,
 ) -> torch.Tensor:
-  """Stage 3b: the object at its base-frame goal position, gated by the
-  grasp (wrist pose x fingertips)."""
+  """The object at its base-frame goal position; ``gated``: only as far as
+  the grasp holds (wrist pose x fingertips), for starts off the object."""
   cmd = _cmd(env, command_name)
-  pos = cmd.metrics["pos_error"]
-  return _grasp_gate(cmd) * tolerance_linear(pos, bounds=(0.0, bound), margin=margin)
+  r = tolerance_linear(cmd.metrics["pos_error"], bounds=(0.0, bound), margin=margin)
+  return _grasp_gate(cmd) * r if gated else r
 
 
 def object_goal_orientation(
-  env, command_name: str = "object_goal", bound: float = 0.2, margin: float = math.pi
+  env,
+  command_name: str = "object_goal",
+  bound: float = 0.2,
+  margin: float = math.pi,
+  gated: bool = False,
 ) -> torch.Tensor:
-  """Stage 3b: the object at its base-frame goal orientation, gated by the
-  grasp."""
+  """The object at its base-frame goal orientation (``gated`` as above)."""
   cmd = _cmd(env, command_name)
-  ori = cmd.metrics["ori_error"]
-  return _grasp_gate(cmd) * tolerance_linear(ori, bounds=(0.0, bound), margin=margin)
+  r = tolerance_linear(cmd.metrics["ori_error"], bounds=(0.0, bound), margin=margin)
+  return _grasp_gate(cmd) * r if gated else r
 
 
 def press(
@@ -612,3 +640,77 @@ def table_force_above(env, sensor_name: str, force: float) -> torch.Tensor:
 def table_touched(env, sensor_name: str) -> torch.Tensor:
   """The sensor's primaries touch the table (termination)."""
   return (env.scene[sensor_name].data.found > 0).any(-1)
+
+
+# -- start: held at the home pose -----------------------------------------
+
+
+def _palm_at_default(env, robot: Entity, palm_body: str):
+  """The palm pose in the robot's root (mocap) frame with every joint at its
+  default (the arm at home): the reset path's body kinematics are stale."""
+  cache = env.__dict__.get("_e2e_palm_at_default")
+  if cache is not None:
+    return cache
+  m = env.sim.mj_model
+  d = mujoco.MjData(m)
+  q = robot.data.default_joint_pos[0].cpu().numpy()
+  d.qpos[robot.indexing.joint_q_adr.cpu().numpy()] = q
+  mujoco.mj_kinematics(m, d)
+  palm = int(robot.indexing.body_ids[robot.find_bodies(palm_body)[0][0]])
+  root = robot.indexing.root_body_id
+  rr = d.xmat[root].reshape(3, 3)
+  pos = rr.T @ (d.xpos[palm] - d.xpos[root])
+  quat = np.zeros(4)
+  mujoco.mju_mat2Quat(quat, (rr.T @ d.xmat[palm].reshape(3, 3)).ravel())
+  cache = (
+    torch.tensor(pos, dtype=torch.float32, device=env.device),
+    torch.tensor(quat, dtype=torch.float32, device=env.device),
+  )
+  env._e2e_palm_at_default = cache
+  return cache
+
+
+def reset_held_at_home(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  grasp_sets: tuple[str, ...],
+  hand: str = "wuji_hand2_right",
+  palm_body: str = "right_palm_link",
+  robot_cfg: SceneEntityCfg = _ROBOT,
+  object_cfg: SceneEntityCfg = _OBJECT,
+) -> None:
+  """The arm at its default (home) pose holding the object in a grasp drawn
+  per env from ``grasp_sets`` (grasp-stage sets: finger joints and the
+  object pose in the palm frame). Run after the robot joint reset."""
+  from wuji_mjlab.tasks.reorient.grasp_stage.mdp import (
+    _init_grasp_tables,
+    sample_rows,
+  )
+  from wuji_mjlab.tasks.reorient.grasp_stage.schema import hand_joint_limits
+
+  env_ids = resolve_env_ids(env, env_ids)
+  n = len(env_ids)
+  if n == 0:
+    return
+  dev = env.device
+  robot: Entity = env.scene[robot_cfg.name]
+  obj: Entity = env.scene[object_cfg.name]
+  _, (gpos, gquat, q) = sample_rows(_init_grasp_tables(env, grasp_sets, hand), n, dev)
+  joints = env.__dict__.get("_e2e_finger_joint_ids")
+  if joints is None:
+    names, _, _ = hand_joint_limits(hand)
+    joints = [robot.find_joints(name)[0][0] for name in names]
+    env._e2e_finger_joint_ids = joints
+  robot.write_joint_state_to_sim(
+    q, torch.zeros_like(q), joint_ids=joints, env_ids=env_ids
+  )
+  root = robot.data.default_root_state[env_ids]
+  base_pos = root[:, :3] + env.scene.env_origins[env_ids]
+  base_quat = root[:, 3:7]
+  ppos, pquat = _palm_at_default(env, robot, palm_body)
+  palm_pos = base_pos + quat_apply(base_quat, ppos.expand(n, 3))
+  palm_quat = quat_mul(base_quat, pquat.expand(n, 4))
+  pos = palm_pos + quat_apply(palm_quat, gpos)
+  quat = quat_mul(palm_quat, gquat)
+  obj.write_root_link_pose_to_sim(torch.cat((pos, quat), -1), env_ids=env_ids)
+  obj.write_root_link_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)

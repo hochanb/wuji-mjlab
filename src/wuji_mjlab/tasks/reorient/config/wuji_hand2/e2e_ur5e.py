@@ -1,27 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Wuji Technology Co., Ltd.
-"""E2E env on the UR5e: the Wuji Hand 2 on a UR5e arm over a table, an
-articulated object (``stapler_pd`` or ``spray_pd``) dropped onto the table
-at a random spot, roll and yaw, and a random goal pose for it in the robot's
-base frame (``e2e.mdp.ObjectPoseGoalCommand``).
+"""E2E env on the UR5e: the Wuji Hand 2 on a UR5e arm over a table, holding
+an articulated object (``stapler_pd`` or ``spray_pd``) at the arm's home pose
+in a grasp drawn from INIT_GRASPS (Dexonomy sets), with a goal grasp
+(GOAL_GRASPS) and a goal pose for the object in the robot's base frame
+(``e2e.mdp.E2EGoalCommand``). Picking the object up off the table is left
+for later (``e2e.mdp.reset_object_on_table`` keeps the table spawns).
 
-Ranges (base frame, metres): goals in GOAL_RANGE (x, y the middle half of the
-table, z 0.40-0.70); spawns over the same x, y with the object's lowest point
-at SPAWN_BOTTOM_Z (the table top is at 0.20). Actions are joint position
-targets for the 6 arm and 20 hand joints around the home pose. Rewards are
-staged, each gated by the one before: the wrist (palm) position, then its
-orientation, towards the goal grasp's palm pose relative to the object
-(GOAL_GRASPS); then the grasp (fingertips, hand shape) and the object's
-base-frame goal pose; then pressing the articulation.
+Goal positions are in GOAL_RANGE (base frame: x, y the middle half of the
+table, z 0.40-0.70; the table top is at 0.20). Actions: arm and finger joint
+target deltas (a zero action holds; the reset pose held in a warmup). Rewards:
+the object's base-frame goal pose; the palm towards the goal grasp's pose
+relative to the object, position then orientation; fingertips and hand shape
+gated by that; the press gated by all of it; table contacts charged.
 """
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 from mjlab.envs import ManagerBasedRlEnvCfg
-from mjlab.envs.mdp.actions import JointPositionActionCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
@@ -43,8 +41,13 @@ from wuji_mjlab.assets.robots.ur5e.ur5e_hand2 import (
   UR5E_TABLE_SIZE,
   get_ur5e_hand2_cfg,
 )
+from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
+  _JOINT_REWARD_PARAMS,
+  _WARMUP_SQUEEZE,
+)
 from wuji_mjlab.tasks.reorient.e2e import mdp as emdp
 from wuji_mjlab.tasks.reorient.grasp_stage import mdp as gmdp
+from wuji_mjlab.tasks.reorient.mdp.actions import JointPositionDeltaActionCfg
 
 TASK = "WujiHand2_E2E_UR5e_50Hz"
 EXPERIMENT_NAME = "wuji_e2e_ur5e_hand2"
@@ -65,11 +68,42 @@ SPAWN_BOTTOM_Z = (0.23, 0.25)  # the object's lowest point; falls onto the table
 _OBJECTS_DIR = (
   Path(__file__).resolve().parents[4] / "assets" / "grasp_stage" / "objects"
 )
+# Starting grasps per object (Dexonomy sets, not in git).
+INIT_GRASPS = {
+  "stapler_pd": _OBJECTS_DIR / "stapler" / "grasps" / "stapler_dex_3k" / "all",
+  "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "spray_pd_dex_3k_trig" / "all",
+}
+# The object dropped: its origin below this height (base frame) [m].
+DROP_HEIGHT = 0.30
+# Delta action steps at |action| = 1 [rad per 50 Hz step]: 1.5 rad/s for the
+# arm's first three joints, twice that for its wrist (joints 4-6), 2.5 rad/s
+# for the fingers.
+ARM_DELTA = 0.03
+WRIST_DELTA = 0.06
+FINGER_DELTA = 0.05
+# Finger joint defaults (the robot's init pose; the reset writes the grasp).
+_HAND_DEFAULT = {
+  r".*_finger1_joint1": 0.30,
+  r".*_finger1_joint2": -0.60,
+  r".*_finger1_joint3": 0.50,
+  r".*_finger1_joint4": 0.40,
+  r".*_finger[2-5]_joint1": 0.50,
+  r".*_finger[2-5]_joint2": 0.0,
+  r".*_finger[2-5]_joint3": 0.60,
+  r".*_finger[2-5]_joint4": 0.30,
+}
+ARM_JOINTS = (
+  "shoulder_pan_joint",
+  "shoulder_lift_joint",
+  "elbow_joint",
+  "wrist_1_joint",
+  "wrist_2_joint",
+  "wrist_3_joint",
+)
 GOAL_GRASPS = {
   "stapler_pd": _OBJECTS_DIR / "stapler_pd" / "grasps" / "goal_regrasp",
   "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "goal_trigger",
 }
-# Staged reward weights (the grasp stage's for the shared terms).
 # Table contacts: the arm links may not touch it (penalty, episode ends);
 # the hand may rest on it up to HAND_TABLE_FREE_FORCE, is charged per newton
 # above that and ends the episode above HAND_TABLE_MAX_FORCE.
@@ -82,13 +116,14 @@ ARM_LINKS = (
 )
 HAND_TABLE_FREE_FORCE = 5.0  # N
 HAND_TABLE_MAX_FORCE = 30.0  # N
+# Staged reward weights: every positive term 10, the press 20.
 REWARD_WEIGHTS = {
-  "wrist_position": 5.0,
-  "wrist_orientation": 5.0,
-  "grasp_tip": 5.0,
+  "wrist_position": 10.0,
+  "wrist_orientation": 10.0,
+  "grasp_tip": 10.0,
   "grasp_joint": 10.0,
-  "object_position": 5.0,
-  "object_orientation": 15.0,
+  "object_position": 10.0,
+  "object_orientation": 10.0,
   "press": 20.0,
   "arm_table": -10.0,  # once: the episode ends
   "hand_table_force": -0.05,  # per newton above the free force
@@ -128,13 +163,22 @@ def build_e2e_ur5e_env_cfg(
     "critic": ObservationGroupCfg(dict(policy), enable_corruption=False),
   }
 
+  # Delta targets: each step moves the last target by action * delta_scale
+  # (a zero action holds it); episodes start at the reset pose, the fingers
+  # squeezed a little into the grasp, held for 0.4 s.
   actions = {
-    "joint_pos": JointPositionActionCfg(
+    "arm_joint_pos": JointPositionDeltaActionCfg(
       entity_name="robot",
-      actuator_names=(".*",),
-      scale=0.5,
-      use_default_offset=True,
-    )
+      actuator_names=ARM_JOINTS,
+      delta_scale=ARM_DELTA,
+      joint_delta_scale={"wrist_[123]_joint": WRIST_DELTA},
+    ),
+    "finger_joint_pos": JointPositionDeltaActionCfg(
+      entity_name="robot",
+      actuator_names=(r".*_finger\d_joint\d",),
+      delta_scale=FINGER_DELTA,
+      squeeze=_WARMUP_SQUEEZE,
+    ),
   }
 
   commands = {
@@ -167,17 +211,10 @@ def build_e2e_ur5e_env_cfg(
         "asset_cfg": SceneEntityCfg("robot", joint_names=(".*",)),
       },
     ),
-    "reset_object": EventTermCfg(
-      func=emdp.reset_object_on_table,
+    "reset_held": EventTermCfg(
+      func=emdp.reset_held_at_home,
       mode="reset",
-      params={
-        "x_range": GOAL_RANGE.x,
-        "y_range": GOAL_RANGE.y,
-        "bottom_z_range": SPAWN_BOTTOM_Z,
-        "yaw_range": (-math.pi, math.pi),
-        "roll_range": (-math.pi, math.pi),  # any side down
-        "corners": emdp.object_corners(object_name),
-      },
+      params={"grasp_sets": (str(INIT_GRASPS[object_name]),)},
     ),
   }
 
@@ -193,8 +230,11 @@ def build_e2e_ur5e_env_cfg(
       func=emdp.wrist_orientation, weight=w["wrist_orientation"], params=goal
     ),
     "grasp_tip": RewardTermCfg(func=emdp.grasp_tip, weight=w["grasp_tip"], params=goal),
+    # The grasp stage's hand-shape parameters (joint importance, max reduce).
     "grasp_joint": RewardTermCfg(
-      func=emdp.grasp_joint, weight=w["grasp_joint"], params=goal
+      func=emdp.grasp_joint,
+      weight=w["grasp_joint"],
+      params={**goal, **_JOINT_REWARD_PARAMS},
     ),
     "object_position": RewardTermCfg(
       func=emdp.object_goal_position, weight=w["object_position"], params=goal
@@ -240,8 +280,8 @@ def build_e2e_ur5e_env_cfg(
 
   terminations = {
     "time_out": TerminationTermCfg(func=mdp.time_out, time_out=True),
-    "object_off_table": TerminationTermCfg(
-      func=emdp.object_below, params={"height": TABLE_TOP - 0.05}
+    "object_dropped": TerminationTermCfg(
+      func=emdp.object_below, params={"height": DROP_HEIGHT}
     ),
     "arm_table": TerminationTermCfg(
       func=emdp.table_touched,
@@ -253,6 +293,11 @@ def build_e2e_ur5e_env_cfg(
     ),
   }
 
+  robot = get_ur5e_hand2_cfg(table=True)
+  robot.init_state.joint_pos = {
+    k: v for k, v in robot.init_state.joint_pos.items() if "finger" not in k
+  } | _HAND_DEFAULT
+
   return ManagerBasedRlEnvCfg(
     scene=SceneCfg(
       terrain=TerrainEntityCfg(terrain_type="plane"),
@@ -260,7 +305,7 @@ def build_e2e_ur5e_env_cfg(
       env_spacing=2.0,
       sensors=sensors,
       entities={
-        "robot": get_ur5e_hand2_cfg(table=True),
+        "robot": robot,
         "object": get_compound_object_cfg(object_name),
       },
     ),

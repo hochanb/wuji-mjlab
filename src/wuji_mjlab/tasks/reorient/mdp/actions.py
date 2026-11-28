@@ -217,3 +217,75 @@ class WristPoseActionCfg(ActionTermCfg):
 
   def build(self, env) -> WristPoseAction:
     return WristPoseAction(self, env)
+
+
+class JointPositionDeltaAction(JointPositionAction):
+  """Joint targets moved by the action each step: target_t = clamp(
+  target_{t-1} + clip(a, -1, 1) * delta_scale) within the soft limits. A zero
+  action holds the last target (a grasp keeps its squeeze). Each episode
+  starts at the pose the reset left (plus ``squeeze``), held for the warmup."""
+
+  cfg: "JointPositionDeltaActionCfg"
+
+  def __init__(self, cfg: "JointPositionDeltaActionCfg", env):
+    super().__init__(cfg, env)
+    self._warmup_steps = warmup_steps(cfg.warmup_time_s, env.step_dt)
+    soft_limits = self._entity.data.soft_joint_pos_limits[:, self._target_ids]
+    self._lower_limits = soft_limits[..., 0]
+    self._upper_limits = soft_limits[..., 1]
+    default = self._entity.data.default_joint_pos[:, self._target_ids].clone()
+    self._delta = torch.full(
+      (len(self._target_names),), cfg.delta_scale, device=self.device
+    )
+    for pattern, value in (cfg.joint_delta_scale or {}).items():
+      hits = [i for i, n in enumerate(self._target_names) if re.fullmatch(pattern, n)]
+      if not hits:
+        raise ValueError(f"joint_delta_scale: '{pattern}' matches no joint")
+      self._delta[hits] = value
+    self._target = default.clone()
+    self._processed_actions.copy_(default)
+    self._squeeze = torch.zeros(len(self._target_names), device=self.device)
+    for pattern, value in (cfg.squeeze or {}).items():
+      hits = [i for i, n in enumerate(self._target_names) if re.fullmatch(pattern, n)]
+      if not hits:
+        raise ValueError(f"squeeze: '{pattern}' matches no joint")
+      self._squeeze[hits] = value
+
+  def process_actions(self, actions: torch.Tensor):
+    self._raw_actions[:] = actions
+    step = torch.clamp(actions, -1.0, 1.0) * self._delta
+    in_warmup = (self._env.episode_length_buf < self._warmup_steps).unsqueeze(-1)
+    moved = torch.clamp(self._target + step, self._lower_limits, self._upper_limits)
+    # In place: observations hold these tensors.
+    self._target.copy_(torch.where(in_warmup, self._target, moved))
+    self._processed_actions.copy_(self._target)
+
+  @property
+  def processed_action(self) -> torch.Tensor:
+    return self._processed_actions
+
+  def reset(self, env_ids: torch.Tensor) -> None:
+    super().reset(env_ids)
+    # Reset events have already written this episode's joint state.
+    pose = self._entity.data.joint_pos[env_ids][:, self._target_ids]
+    start = torch.clamp(
+      pose + self._squeeze, self._lower_limits[env_ids], self._upper_limits[env_ids]
+    )
+    self._target[env_ids] = start
+    self._processed_actions[env_ids] = start
+
+
+@dataclass(kw_only=True)
+class JointPositionDeltaActionCfg(JointPositionActionCfg):
+  """Delta joint targets (see ``JointPositionDeltaAction``)."""
+
+  delta_scale: float = 0.05  # rad per step at |action| = 1
+  # {joint regex: rad per step} overriding delta_scale for those joints.
+  joint_delta_scale: dict[str, float] | None = None
+  warmup_time_s: float = 0.4
+  # {joint regex: rad} added to the reset pose for the starting target, e.g.
+  # to grip what the reset put in the hand instead of just touching it.
+  squeeze: dict[str, float] | None = None
+
+  def build(self, env) -> JointPositionDeltaAction:
+    return JointPositionDeltaAction(self, env)
