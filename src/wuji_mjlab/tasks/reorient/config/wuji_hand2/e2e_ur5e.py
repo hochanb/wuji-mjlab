@@ -8,13 +8,17 @@ base frame (``e2e.mdp.ObjectPoseGoalCommand``).
 Ranges (base frame, metres): goals in GOAL_RANGE (x, y the middle half of the
 table, z 0.40-0.70); spawns over the same x, y with the object's lowest point
 at SPAWN_BOTTOM_Z (the table top is at 0.20). Actions are joint position
-targets for the 6 arm and 20 hand joints around the home pose; the rewards
-are placeholders (object-goal distance, action rate) until the task is set.
+targets for the 6 arm and 20 hand joints around the home pose. Rewards are
+staged, each gated by the one before: the wrist (palm) position, then its
+orientation, towards the goal grasp's palm pose relative to the object
+(GOAL_GRASPS); then the grasp (fingertips, hand shape) and the object's
+base-frame goal pose; then pressing the articulation.
 """
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.actions import JointPositionActionCfg
@@ -24,6 +28,7 @@ from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.scene import SceneCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.tasks.velocity import mdp
 from mjlab.terrains import TerrainEntityCfg
@@ -55,6 +60,39 @@ GOAL_RANGE = emdp.ObjectPoseGoalCommandCfg.GoalRangeCfg(
   x=_XY[0], y=_XY[1], z=(0.40, 0.70)
 )
 SPAWN_BOTTOM_Z = (0.23, 0.25)  # the object's lowest point; falls onto the table
+# Goal grasp per object (grasp-stage sets: palm-frame object pose, fingertip
+# targets, joint goals; the env body frame at the parts' COM).
+_OBJECTS_DIR = (
+  Path(__file__).resolve().parents[4] / "assets" / "grasp_stage" / "objects"
+)
+GOAL_GRASPS = {
+  "stapler_pd": _OBJECTS_DIR / "stapler_pd" / "grasps" / "goal_regrasp",
+  "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "goal_trigger",
+}
+# Staged reward weights (the grasp stage's for the shared terms).
+# Table contacts: the arm links may not touch it (penalty, episode ends);
+# the hand may rest on it up to HAND_TABLE_FREE_FORCE, is charged per newton
+# above that and ends the episode above HAND_TABLE_MAX_FORCE.
+ARM_LINKS = (
+  "shoulder_link",
+  "upper_arm_link",
+  "forearm_link",
+  "wrist_1_link",
+  "wrist_2_link",
+)
+HAND_TABLE_FREE_FORCE = 5.0  # N
+HAND_TABLE_MAX_FORCE = 30.0  # N
+REWARD_WEIGHTS = {
+  "wrist_position": 5.0,
+  "wrist_orientation": 5.0,
+  "grasp_tip": 5.0,
+  "grasp_joint": 10.0,
+  "object_position": 5.0,
+  "object_orientation": 15.0,
+  "press": 20.0,
+  "arm_table": -10.0,  # once: the episode ends
+  "hand_table_force": -0.05,  # per newton above the free force
+}
 
 
 def build_e2e_ur5e_env_cfg(
@@ -80,6 +118,9 @@ def build_e2e_ur5e_env_cfg(
     "goal_pose": ObservationTermCfg(
       func=mdp.generated_commands, params={"command_name": "object_goal"}
     ),
+    "wrist_target": ObservationTermCfg(func=emdp.wrist_target, params=goal),
+    "tip_error": ObservationTermCfg(func=emdp.tip_error, params=goal),
+    "joint_goal": ObservationTermCfg(func=emdp.joint_goal, params=goal),
     "actions": ObservationTermCfg(func=mdp.last_action),
   }
   observations = {
@@ -97,10 +138,11 @@ def build_e2e_ur5e_env_cfg(
   }
 
   commands = {
-    "object_goal": emdp.ObjectPoseGoalCommandCfg(
+    "object_goal": emdp.E2EGoalCommandCfg(
       resampling_time_range=(1.0e9, 1.0e9),  # one goal per episode
       debug_vis=True,
       compound=object_name,
+      grasp_folder=str(GOAL_GRASPS[object_name]),
       goal_range=GOAL_RANGE,
       orientation="cone",  # x axis within 45 deg of the base -x, roll +-60 deg
       cone_deg=45.0,
@@ -139,17 +181,75 @@ def build_e2e_ur5e_env_cfg(
     ),
   }
 
+  # Staged rewards, each gated by the previous stage: wrist position ->
+  # wrist orientation -> grasp (fingertips, hand shape) and the object's
+  # base-frame goal pose -> press.
+  w = REWARD_WEIGHTS
   rewards = {
-    "object_goal": RewardTermCfg(
-      func=emdp.object_goal_distance, weight=1.0, params={**goal, "std": 0.1}
+    "wrist_position": RewardTermCfg(
+      func=emdp.wrist_position, weight=w["wrist_position"], params=goal
+    ),
+    "wrist_orientation": RewardTermCfg(
+      func=emdp.wrist_orientation, weight=w["wrist_orientation"], params=goal
+    ),
+    "grasp_tip": RewardTermCfg(func=emdp.grasp_tip, weight=w["grasp_tip"], params=goal),
+    "grasp_joint": RewardTermCfg(
+      func=emdp.grasp_joint, weight=w["grasp_joint"], params=goal
+    ),
+    "object_position": RewardTermCfg(
+      func=emdp.object_goal_position, weight=w["object_position"], params=goal
+    ),
+    "object_orientation": RewardTermCfg(
+      func=emdp.object_goal_orientation, weight=w["object_orientation"], params=goal
+    ),
+    "press": RewardTermCfg(
+      func=emdp.press,
+      weight=w["press"],
+      params={**goal, **articulation, "finger": joints[0].press_finger},
+    ),
+    "arm_table": RewardTermCfg(
+      func=emdp.table_contact,
+      weight=w["arm_table"],
+      params={"sensor_name": "arm_table"},
+    ),
+    "hand_table_force": RewardTermCfg(
+      func=emdp.table_force_excess,
+      weight=w["hand_table_force"],
+      params={"sensor_name": "hand_table", "free_force": HAND_TABLE_FREE_FORCE},
     ),
     "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.01),
   }
+
+  table = ContactMatch(mode="geom", pattern="table", entity="robot")
+  sensors = (
+    ContactSensorCfg(
+      name="arm_table",
+      primary=ContactMatch(mode="body", pattern=ARM_LINKS, entity="robot"),
+      secondary=table,
+      fields=("found",),
+    ),
+    # The hand and the flange link it is mounted on (wrist_3's subtree).
+    ContactSensorCfg(
+      name="hand_table",
+      primary=ContactMatch(mode="subtree", pattern="wrist_3_link", entity="robot"),
+      secondary=table,
+      fields=("found", "force"),
+      reduce="netforce",
+    ),
+  )
 
   terminations = {
     "time_out": TerminationTermCfg(func=mdp.time_out, time_out=True),
     "object_off_table": TerminationTermCfg(
       func=emdp.object_below, params={"height": TABLE_TOP - 0.05}
+    ),
+    "arm_table": TerminationTermCfg(
+      func=emdp.table_touched,
+      params={"sensor_name": "arm_table"},
+    ),
+    "hand_table_force": TerminationTermCfg(
+      func=emdp.table_force_above,
+      params={"sensor_name": "hand_table", "force": HAND_TABLE_MAX_FORCE},
     ),
   }
 
@@ -158,6 +258,7 @@ def build_e2e_ur5e_env_cfg(
       terrain=TerrainEntityCfg(terrain_type="plane"),
       num_envs=num_envs,
       env_spacing=2.0,
+      sensors=sensors,
       entities={
         "robot": get_ur5e_hand2_cfg(table=True),
         "object": get_compound_object_cfg(object_name),

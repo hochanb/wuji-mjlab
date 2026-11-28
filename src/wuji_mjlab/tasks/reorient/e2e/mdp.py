@@ -11,6 +11,7 @@ it, turned 180 deg about z).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,8 @@ from mjlab.utils.lab_api.math import (
   quat_mul,
   sample_uniform,
 )
+
+from wuji_mjlab.tasks.reorient.mdp.rewards import tolerance, tolerance_linear
 
 if TYPE_CHECKING:
   from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnv
@@ -278,3 +281,334 @@ def object_below(
   obj: Entity = env.scene[object_cfg.name]
   pos = quat_apply_inverse(base_quat, obj.data.root_link_pos_w - base_pos)
   return pos[:, 2] < height
+
+
+# -- staged grasp goal: wrist pose -> hand shape -> object pose -> press -------
+
+
+class E2EGoalCommand(ObjectPoseGoalCommand):
+  """The object goal pose plus a goal grasp from ``grasp_folder`` (a
+  grasp-stage set: the object pose in the palm frame, fingertip targets in
+  the object frame, finger joint goals), one row per env, drawn per episode.
+
+  The wrist (palm) target follows the object: the palm pose that puts the
+  object where the grasp has it. Fingertip targets ride on the object body
+  carrying their part (an articulated lid or trigger moves them)."""
+
+  cfg: E2EGoalCommandCfg
+
+  def __init__(self, cfg: E2EGoalCommandCfg, env: ManagerBasedRlEnv):
+    super().__init__(cfg, env)
+    from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
+      articulated_body,
+    )
+    from wuji_mjlab.assets.robots.wuji_hand2.hand2_geometry import (
+      HAND2_TIP_PAD_DEPTH,
+      HAND2_TIP_PAD_POINTS,
+    )
+    from wuji_mjlab.tasks.reorient.grasp_stage.schema import (
+      hand_joint_limits,
+      load_grasp_set,
+    )
+
+    dev = self.device
+    self.robot: Entity = env.scene[cfg.robot_name]
+    g = load_grasp_set(cfg.grasp_folder, cfg.hand)
+    t = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=dev)  # noqa: E731
+    self._g_obj_pos, self._g_obj_quat = t(g.object_pos), t(g.object_quat)
+    self._g_tip_pts, self._g_tip_nrm = t(g.tip_points), t(g.tip_normals)
+    self._g_tip_w, self._g_joint_q = t(g.tip_weights), t(g.joint_q)
+    self._g_joint_w = t(g.joint_weights)
+    names = self.object.body_names
+    self._g_tip_body = torch.tensor(
+      [
+        [names.index(articulated_body(cfg.compound, p)) for p in row]
+        for row in g.tip_points
+      ],
+      dtype=torch.long,
+      device=dev,
+    )
+    self.grasp_index = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
+    joints, _, _ = hand_joint_limits(cfg.hand)
+    self.finger_joint_ids = torch.tensor(
+      [self.robot.find_joints(n)[0][0] for n in joints], dtype=torch.long, device=dev
+    )
+    self.palm_body = self.robot.find_bodies(cfg.palm_body)[0][0]
+    self.tip_sites = torch.tensor(
+      self.robot.find_sites(cfg.tip_site_pattern)[0], dtype=torch.long, device=dev
+    )
+    self._pad = t(HAND2_TIP_PAD_POINTS)
+    self._pad_depth = HAND2_TIP_PAD_DEPTH
+    for k in ("wrist_pos_error", "wrist_ori_error", "tip_error", "joint_error"):
+      self.metrics[k] = torch.zeros(self.num_envs, device=dev)
+
+  def _resample_command(self, env_ids: torch.Tensor) -> None:
+    super()._resample_command(env_ids)
+    rows = self._g_obj_pos.shape[0]
+    self.grasp_index[env_ids] = torch.randint(
+      0, rows, (len(env_ids),), device=self.device
+    )
+
+  # -- wrist ---------------------------------------------------------------
+  def palm_pose_w(self) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+      self.robot.data.body_link_pos_w[:, self.palm_body],
+      self.robot.data.body_link_quat_w[:, self.palm_body],
+    )
+
+  def palm_target_w(self) -> tuple[torch.Tensor, torch.Tensor]:
+    """The palm pose that puts the object at the grasp's palm-frame pose."""
+    i = self.grasp_index
+    obj_pos, obj_quat = (
+      self.object.data.root_link_pos_w,
+      self.object.data.root_link_quat_w,
+    )
+    quat = quat_mul(obj_quat, quat_inv(self._g_obj_quat[i]))
+    return obj_pos - quat_apply(quat, self._g_obj_pos[i]), quat
+
+  def wrist_errors(self) -> tuple[torch.Tensor, torch.Tensor]:
+    pos, quat = self.palm_pose_w()
+    tpos, tquat = self.palm_target_w()
+    return (pos - tpos).norm(dim=-1), quat_error_magnitude(quat, tquat)
+
+  def wrist_target_in_palm(self) -> torch.Tensor:
+    """[N, 7] the palm target in the palm frame (position, wxyz)."""
+    pos, quat = self.palm_pose_w()
+    tpos, tquat = self.palm_target_w()
+    return torch.cat(
+      (quat_apply_inverse(quat, tpos - pos), quat_mul(quat_inv(quat), tquat)), -1
+    )
+
+  # -- hand ----------------------------------------------------------------
+  @property
+  def tip_weights(self) -> torch.Tensor:
+    return self._g_tip_w[self.grasp_index]
+
+  @property
+  def joint_weights(self) -> torch.Tensor:
+    return self._g_joint_w[self.grasp_index]
+
+  @property
+  def joint_goal(self) -> torch.Tensor:
+    return self._g_joint_q[self.grasp_index]
+
+  def tip_errors(self) -> tuple[torch.Tensor, torch.Tensor]:
+    """[N, F, 3] fingertip pad point minus its touching position (target +
+    pad depth along the normal), object frame; [N, F] cosine of (tip -
+    target) with the normal."""
+    i = self.grasp_index
+    site_pos = self.robot.data.site_pos_w[:, self.tip_sites]
+    site_quat = self.robot.data.site_quat_w[:, self.tip_sites]
+    tip = site_pos + quat_apply(site_quat, self._pad.expand(self.num_envs, -1, -1))
+    body = self._g_tip_body[i]  # [N, F]
+    bpos = torch.gather(
+      self.object.data.body_link_pos_w, 1, body[..., None].expand(-1, -1, 3)
+    )
+    bquat = torch.gather(
+      self.object.data.body_link_quat_w, 1, body[..., None].expand(-1, -1, 4)
+    )
+    target = bpos + quat_apply(bquat, self._g_tip_pts[i])
+    normal = quat_apply(bquat, self._g_tip_nrm[i])
+    offset = tip - (target + self._pad_depth * normal)
+    rel = tip - target
+    cos = (rel * normal).sum(-1) / rel.norm(dim=-1).clamp_min(1e-6)
+    return quat_apply_inverse(bquat, offset), cos
+
+  def joint_errors(self) -> torch.Tensor:
+    """[N, F, J] |q - q_goal| per finger joint."""
+    q = self.robot.data.joint_pos[:, self.finger_joint_ids]
+    return (q - self.joint_goal).abs().view(self.num_envs, 5, -1)
+
+  def _update_metrics(self) -> None:
+    super()._update_metrics()
+    wp, wo = self.wrist_errors()
+    self.metrics["wrist_pos_error"], self.metrics["wrist_ori_error"] = wp, wo
+    d = self.tip_errors()[0].norm(dim=-1)
+    self.metrics["tip_error"] = _weighted_mean(d, self.tip_weights)
+    self.metrics["joint_error"] = _weighted_mean(
+      self.joint_errors().amax(-1), self.joint_weights
+    )
+
+  def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
+    super()._debug_vis_impl(visualizer)
+    pos, quat = self.palm_target_w()
+    pos, quat = pos.cpu().numpy(), quat.cpu().numpy()
+    for i in visualizer.get_env_indices(self.num_envs):
+      rot = np.empty(9)
+      mujoco.mju_quat2Mat(rot, quat[i].astype(np.float64))
+      visualizer.add_frame(
+        pos[i], rot.reshape(3, 3), scale=0.06, label=f"wrist_target_{i}"
+      )
+
+
+@dataclass(kw_only=True)
+class E2EGoalCommandCfg(ObjectPoseGoalCommandCfg):
+  grasp_folder: str = ""
+  hand: str = "wuji_hand2_right"
+  robot_name: str = "robot"
+  palm_body: str = "right_palm_link"
+  tip_site_pattern: str = ".*_finger[1-5]_tip"
+
+  def build(self, env: ManagerBasedRlEnv) -> E2EGoalCommand:
+    return E2EGoalCommand(self, env)
+
+
+def _weighted_mean(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+  return (values * weights).sum(-1) / weights.sum(-1).clamp_min(1e-6)
+
+
+def _cmd(env, command_name: str) -> E2EGoalCommand:
+  return env.command_manager.get_term(command_name)
+
+
+def _wrist_gate(cmd: E2EGoalCommand, pos_bound, pos_margin, ori_bound, ori_margin):
+  wp, wo = cmd.wrist_errors()
+  pos = tolerance(wp, bounds=(0.0, pos_bound), margin=pos_margin)
+  ori = tolerance(wo, bounds=(0.0, ori_bound), margin=ori_margin)
+  return pos, ori
+
+
+def _tip_score(cmd: E2EGoalCommand, scale: float = 0.02, angle_power: float = 2.0):
+  offset, cos = cmd.tip_errors()
+  facing = (1.0 - torch.acos(cos.clamp(-1.0, 1.0)) / math.pi).pow(angle_power)
+  return _weighted_mean(
+    torch.exp(-offset.norm(dim=-1) / scale) * facing, cmd.tip_weights
+  )
+
+
+# Gates between the stages: (bound, margin) of the previous stage's error.
+_WRIST_POS_GATE = (0.02, 0.05)  # m
+_WRIST_ORI_GATE = (0.2, 0.3)  # rad
+
+
+def wrist_position(
+  env, command_name: str = "object_goal", bound: float = 0.02, margin: float = 0.5
+) -> torch.Tensor:
+  """Stage 1: the palm towards its grasp pose (linear tolerance)."""
+  wp, _ = _cmd(env, command_name).wrist_errors()
+  return tolerance_linear(wp, bounds=(0.0, bound), margin=margin)
+
+
+def wrist_orientation(
+  env, command_name: str = "object_goal", bound: float = 0.2, margin: float = math.pi
+) -> torch.Tensor:
+  """Stage 2: the palm orientation, gated by the palm position."""
+  cmd = _cmd(env, command_name)
+  pos_gate, _ = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
+  _, wo = cmd.wrist_errors()
+  return pos_gate * tolerance_linear(wo, bounds=(0.0, bound), margin=margin)
+
+
+def grasp_tip(env, command_name: str = "object_goal") -> torch.Tensor:
+  """Stage 3a: fingertips on their targets, gated by the wrist pose."""
+  cmd = _cmd(env, command_name)
+  pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
+  return pos_gate * ori_gate * _tip_score(cmd)
+
+
+def grasp_joint(
+  env, command_name: str = "object_goal", scale: float = 0.6, gate_floor: float = 0.3
+) -> torch.Tensor:
+  """Stage 3a: the hand shape (each finger's largest joint error), gated by
+  the wrist pose (``gate_floor`` always paid)."""
+  cmd = _cmd(env, command_name)
+  pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
+  gate = gate_floor + (1.0 - gate_floor) * pos_gate * ori_gate
+  per_finger = torch.exp(-cmd.joint_errors().amax(-1) / scale)
+  return gate * _weighted_mean(per_finger, cmd.joint_weights)
+
+
+def _grasp_gate(cmd: E2EGoalCommand) -> torch.Tensor:
+  pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
+  return pos_gate * ori_gate * _tip_score(cmd)
+
+
+def object_goal_position(
+  env, command_name: str = "object_goal", bound: float = 0.01, margin: float = 0.3
+) -> torch.Tensor:
+  """Stage 3b: the object at its base-frame goal position, gated by the
+  grasp (wrist pose x fingertips)."""
+  cmd = _cmd(env, command_name)
+  pos = cmd.metrics["pos_error"]
+  return _grasp_gate(cmd) * tolerance_linear(pos, bounds=(0.0, bound), margin=margin)
+
+
+def object_goal_orientation(
+  env, command_name: str = "object_goal", bound: float = 0.2, margin: float = math.pi
+) -> torch.Tensor:
+  """Stage 3b: the object at its base-frame goal orientation, gated by the
+  grasp."""
+  cmd = _cmd(env, command_name)
+  ori = cmd.metrics["ori_error"]
+  return _grasp_gate(cmd) * tolerance_linear(ori, bounds=(0.0, bound), margin=margin)
+
+
+def press(
+  env,
+  joint_names: str,
+  rest: float,
+  pressed: float,
+  finger: int,
+  command_name: str = "object_goal",
+  pos_bound: float = 0.015,
+  ori_bound: float = 0.3,
+  tip_bound: float = 0.01,
+) -> torch.Tensor:
+  """Stage 4: how far the articulation is pressed (0..1), paid once the
+  object is at its goal pose and ``finger``'s tip on its (moving) target."""
+  from wuji_mjlab.tasks.reorient.grasp_stage.mdp import _object_joints
+
+  cmd = _cmd(env, command_name)
+  q = cmd.object.data.joint_pos[:, _object_joints(env, joint_names)]
+  depth = ((q - rest) / (pressed - rest)).clamp(0.0, 1.0).mean(-1)
+  tip = cmd.tip_errors()[0][:, finger].norm(dim=-1)
+  gate = (
+    (cmd.metrics["pos_error"] < pos_bound)
+    & (cmd.metrics["ori_error"] < ori_bound)
+    & (tip < tip_bound)
+  )
+  return gate.float() * depth
+
+
+def wrist_target(env, command_name: str = "object_goal") -> torch.Tensor:
+  """[N, 7] the palm target in the palm frame."""
+  return _cmd(env, command_name).wrist_target_in_palm()
+
+
+def tip_error(env, command_name: str = "object_goal") -> torch.Tensor:
+  """[N, 15] fingertip offsets from their touching positions, object frame."""
+  return _cmd(env, command_name).tip_errors()[0].flatten(1)
+
+
+def joint_goal(env, command_name: str = "object_goal") -> torch.Tensor:
+  """[N, 20] the finger joint goals."""
+  return _cmd(env, command_name).joint_goal
+
+
+# -- table contacts --------------------------------------------------------
+
+
+def _contact_force(env, sensor_name: str) -> torch.Tensor:
+  """[N] the sensor's contact force magnitude, summed over its primaries."""
+  return env.scene[sensor_name].data.force.norm(dim=-1).sum(-1)
+
+
+def table_contact(env, sensor_name: str) -> torch.Tensor:
+  """1 where the sensor's primaries touch the table (e.g. the arm links)."""
+  return (env.scene[sensor_name].data.found > 0).any(-1).float()
+
+
+def table_force_excess(env, sensor_name: str, free_force: float = 5.0) -> torch.Tensor:
+  """Contact force on the table above ``free_force`` [N] (the hand may rest
+  on it lightly, not press into it)."""
+  return (_contact_force(env, sensor_name) - free_force).clamp_min(0.0)
+
+
+def table_force_above(env, sensor_name: str, force: float) -> torch.Tensor:
+  """The sensor's contact force on the table above ``force`` [N]."""
+  return _contact_force(env, sensor_name) > force
+
+
+def table_touched(env, sensor_name: str) -> torch.Tensor:
+  """The sensor's primaries touch the table (termination)."""
+  return (env.scene[sensor_name].data.found > 0).any(-1)
