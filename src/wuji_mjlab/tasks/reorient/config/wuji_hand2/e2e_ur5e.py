@@ -144,6 +144,10 @@ def _full(bodies: tuple[str, ...]) -> tuple[str, ...]:
 
 HAND_TABLE_FREE_FORCE = 5.0  # N
 HAND_TABLE_MAX_FORCE = 30.0  # N
+# The floor of the gates on the object pose, finger and press terms: paid
+# even before the palm (and, for the press, the object pose and the grasp)
+# are in place.
+GATE_FLOOR = 0.2
 # Staged reward weights: every positive term 10, the press 20.
 REWARD_WEIGHTS = {
   "wrist_position": 10.0,
@@ -315,30 +319,39 @@ def build_e2e_ur5e_env_cfg(
     "wrist_orientation": RewardTermCfg(
       func=emdp.wrist_orientation, weight=w["wrist_orientation"], params=goal
     ),
-    "grasp_tip": RewardTermCfg(func=emdp.grasp_tip, weight=w["grasp_tip"], params=goal),
+    "grasp_tip": RewardTermCfg(
+      func=emdp.grasp_tip,
+      weight=w["grasp_tip"],
+      params={**goal, "gate_floor": GATE_FLOOR},
+    ),
     # The grasp stage's hand-shape parameters (joint importance, max reduce).
     "grasp_joint": RewardTermCfg(
       func=emdp.grasp_joint,
       weight=w["grasp_joint"],
-      # No floor: nothing before the palm is at the goal grasp's pose.
-      params={**goal, **_JOINT_REWARD_PARAMS, "gate_floor": 0.0},
+      params={**goal, **_JOINT_REWARD_PARAMS, "gate_floor": GATE_FLOOR},
     ),
-    # The object's base-frame goal pose and the fingers (above) pay only as
-    # far as the palm sits at the goal grasp's pose relative to the object.
+    # The object's base-frame goal pose and the fingers (above) pay as far as
+    # the palm sits at the goal grasp's pose relative to the object (GATE_FLOOR
+    # always).
     "object_position": RewardTermCfg(
       func=emdp.object_goal_position,
       weight=w["object_position"],
-      params={**goal, "wrist_gated": True},
+      params={**goal, "wrist_gated": True, "wrist_gate_floor": GATE_FLOOR},
     ),
     "object_orientation": RewardTermCfg(
       func=emdp.object_goal_orientation,
       weight=w["object_orientation"],
-      params={**goal, "wrist_gated": True},
+      params={**goal, "wrist_gated": True, "wrist_gate_floor": GATE_FLOOR},
     ),
     "press": RewardTermCfg(
       func=emdp.press,
       weight=w["press"],
-      params={**goal, **articulation, "finger": joints[0].press_finger},
+      params={
+        **goal,
+        **articulation,
+        "finger": joints[0].press_finger,
+        "gate_floor": GATE_FLOOR,
+      },
     ),
     "arm_table": RewardTermCfg(
       func=emdp.table_contact,

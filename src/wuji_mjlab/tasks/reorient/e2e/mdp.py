@@ -519,11 +519,15 @@ def wrist_orientation(
   return cmd.grasped_gate() * r
 
 
-def grasp_tip(env, command_name: str = "object_goal") -> torch.Tensor:
-  """Stage 3a: fingertips on their targets, gated by the wrist pose."""
+def grasp_tip(
+  env, command_name: str = "object_goal", gate_floor: float = 0.0
+) -> torch.Tensor:
+  """Stage 3a: fingertips on their targets, gated by the wrist pose
+  (``gate_floor`` always paid)."""
   cmd = _cmd(env, command_name)
   pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
-  return cmd.grasped_gate() * pos_gate * ori_gate * _tip_score(cmd)
+  gate = gate_floor + (1.0 - gate_floor) * pos_gate * ori_gate
+  return cmd.grasped_gate() * gate * _tip_score(cmd)
 
 
 def grasp_joint(
@@ -579,6 +583,7 @@ def object_goal_position(
   margin: float = 0.3,
   gated: bool = False,
   wrist_gated: bool = False,
+  wrist_gate_floor: float = 0.0,
 ) -> torch.Tensor:
   """The object at its base-frame goal position; ``gated``: only as far as
   the grasp holds (wrist pose x fingertips); ``wrist_gated``: only as far as
@@ -587,7 +592,7 @@ def object_goal_position(
   r = tolerance_linear(cmd.metrics["pos_error"], bounds=(0.0, bound), margin=margin)
   r = r * cmd.grasped_gate()
   if wrist_gated:
-    r = r * _wrist_gate_product(cmd)
+    r = r * (wrist_gate_floor + (1.0 - wrist_gate_floor) * _wrist_gate_product(cmd))
   return _grasp_gate(cmd) * r if gated else r
 
 
@@ -598,6 +603,7 @@ def object_goal_orientation(
   margin: float = math.pi,
   gated: bool = False,
   wrist_gated: bool = False,
+  wrist_gate_floor: float = 0.0,
 ) -> torch.Tensor:
   """The object at its base-frame goal orientation (``gated``,
   ``wrist_gated`` as above)."""
@@ -605,7 +611,7 @@ def object_goal_orientation(
   r = tolerance_linear(cmd.metrics["ori_error"], bounds=(0.0, bound), margin=margin)
   r = r * cmd.grasped_gate()
   if wrist_gated:
-    r = r * _wrist_gate_product(cmd)
+    r = r * (wrist_gate_floor + (1.0 - wrist_gate_floor) * _wrist_gate_product(cmd))
   return _grasp_gate(cmd) * r if gated else r
 
 
@@ -619,21 +625,26 @@ def press(
   pos_bound: float = 0.015,
   ori_bound: float = 0.3,
   tip_bound: float = 0.01,
+  gate_floor: float = 0.0,
 ) -> torch.Tensor:
-  """Stage 4: how far the articulation is pressed (0..1), paid once the
-  object is at its goal pose and ``finger``'s tip on its (moving) target."""
+  """Stage 4: how far the articulation is pressed (0..1), as far as the
+  object is at its base-frame goal pose (within ``pos_bound`` [m] /
+  ``ori_bound`` [rad], smooth past them), the palm at the goal grasp's pose
+  relative to it, the fingertips on their targets and ``finger``'s tip on its
+  (moving) target (within ``tip_bound``); ``gate_floor`` always paid."""
   from wuji_mjlab.tasks.reorient.grasp_stage.mdp import _object_joints
 
   cmd = _cmd(env, command_name)
   q = cmd.object.data.joint_pos[:, _object_joints(env, joint_names)]
   depth = ((q - rest) / (pressed - rest)).clamp(0.0, 1.0).mean(-1)
   tip = cmd.tip_errors()[0][:, finger].norm(dim=-1)
-  gate = (
-    (cmd.metrics["pos_error"] < pos_bound)
-    & (cmd.metrics["ori_error"] < ori_bound)
-    & (tip < tip_bound)
-  )
-  return gate.float() * depth * cmd.grasped_gate()
+  pose = tolerance(
+    cmd.metrics["pos_error"], bounds=(0.0, pos_bound), margin=pos_bound
+  ) * tolerance(cmd.metrics["ori_error"], bounds=(0.0, ori_bound), margin=ori_bound)
+  finger_on = tolerance(tip, bounds=(0.0, tip_bound), margin=tip_bound)
+  gate = pose * _wrist_gate_product(cmd) * _tip_score(cmd) * finger_on
+  gate = gate_floor + (1.0 - gate_floor) * gate
+  return gate * depth * cmd.grasped_gate()
 
 
 def wrist_target(env, command_name: str = "object_goal") -> torch.Tensor:
