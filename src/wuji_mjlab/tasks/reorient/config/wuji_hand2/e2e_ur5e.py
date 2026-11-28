@@ -320,13 +320,20 @@ def build_e2e_ur5e_env_cfg(
     "grasp_joint": RewardTermCfg(
       func=emdp.grasp_joint,
       weight=w["grasp_joint"],
-      params={**goal, **_JOINT_REWARD_PARAMS},
+      # No floor: nothing before the palm is at the goal grasp's pose.
+      params={**goal, **_JOINT_REWARD_PARAMS, "gate_floor": 0.0},
     ),
+    # The object's base-frame goal pose and the fingers (above) pay only as
+    # far as the palm sits at the goal grasp's pose relative to the object.
     "object_position": RewardTermCfg(
-      func=emdp.object_goal_position, weight=w["object_position"], params=goal
+      func=emdp.object_goal_position,
+      weight=w["object_position"],
+      params={**goal, "wrist_gated": True},
     ),
     "object_orientation": RewardTermCfg(
-      func=emdp.object_goal_orientation, weight=w["object_orientation"], params=goal
+      func=emdp.object_goal_orientation,
+      weight=w["object_orientation"],
+      params={**goal, "wrist_gated": True},
     ),
     "press": RewardTermCfg(
       func=emdp.press,

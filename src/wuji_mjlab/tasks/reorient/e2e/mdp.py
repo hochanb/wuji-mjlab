@@ -560,6 +560,13 @@ def grasp_joint(
   return gate * _weighted_mean(per_joint.flatten(1), weights.flatten(1))
 
 
+def _wrist_gate_product(cmd: E2EGoalCommand) -> torch.Tensor:
+  """How close the palm is to the goal grasp's pose relative to the object
+  (position x orientation gates, _WRIST_POS_GATE / _WRIST_ORI_GATE)."""
+  pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
+  return pos_gate * ori_gate
+
+
 def _grasp_gate(cmd: E2EGoalCommand) -> torch.Tensor:
   pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
   return pos_gate * ori_gate * _tip_score(cmd)
@@ -571,12 +578,16 @@ def object_goal_position(
   bound: float = 0.01,
   margin: float = 0.3,
   gated: bool = False,
+  wrist_gated: bool = False,
 ) -> torch.Tensor:
   """The object at its base-frame goal position; ``gated``: only as far as
-  the grasp holds (wrist pose x fingertips), for starts off the object."""
+  the grasp holds (wrist pose x fingertips); ``wrist_gated``: only as far as
+  the palm sits at the goal grasp's pose relative to the object."""
   cmd = _cmd(env, command_name)
   r = tolerance_linear(cmd.metrics["pos_error"], bounds=(0.0, bound), margin=margin)
   r = r * cmd.grasped_gate()
+  if wrist_gated:
+    r = r * _wrist_gate_product(cmd)
   return _grasp_gate(cmd) * r if gated else r
 
 
@@ -586,11 +597,15 @@ def object_goal_orientation(
   bound: float = 0.2,
   margin: float = math.pi,
   gated: bool = False,
+  wrist_gated: bool = False,
 ) -> torch.Tensor:
-  """The object at its base-frame goal orientation (``gated`` as above)."""
+  """The object at its base-frame goal orientation (``gated``,
+  ``wrist_gated`` as above)."""
   cmd = _cmd(env, command_name)
   r = tolerance_linear(cmd.metrics["ori_error"], bounds=(0.0, bound), margin=margin)
   r = r * cmd.grasped_gate()
+  if wrist_gated:
+    r = r * _wrist_gate_product(cmd)
   return _grasp_gate(cmd) * r if gated else r
 
 
