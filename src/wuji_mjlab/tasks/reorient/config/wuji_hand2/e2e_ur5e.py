@@ -38,6 +38,7 @@ from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
   get_compound_object_cfg,
 )
 from wuji_mjlab.assets.robots.ur5e.ur5e_hand2 import (
+  HAND_PREFIX,
   UR5E_TABLE_POS,
   UR5E_TABLE_SIZE,
   get_ur5e_hand2_cfg,
@@ -127,6 +128,20 @@ ARM_LINKS = (
   "wrist_1_link",
   "wrist_2_link",
 )
+FINGER_LINKS = tuple(
+  f"right_finger{f}_link{k}" for f in range(1, 6) for k in range(1, 5)
+)
+# The fingertip pads collide on their own bodies (``*_tip_sensor``).
+FINGER_TIPS = tuple(f"right_finger{f}_tip_sensor" for f in range(1, 6))
+HAND_BODIES = ("right_palm_link", *FINGER_LINKS, *FINGER_TIPS)
+
+
+def _full(bodies: tuple[str, ...]) -> tuple[str, ...]:
+  """Hand body names as compiled (the entity's name lookup drops the hand's
+  attachment prefix, sensors need the full names)."""
+  return tuple(f"robot/{HAND_PREFIX}{b}" for b in bodies)
+
+
 HAND_TABLE_FREE_FORCE = 5.0  # N
 HAND_TABLE_MAX_FORCE = 30.0  # N
 # Staged reward weights: every positive term 10, the press 20.
@@ -140,6 +155,15 @@ REWARD_WEIGHTS = {
   "press": 20.0,
   "arm_table": -10.0,  # once: the episode ends
   "hand_table_force": -0.05,  # per newton above the free force
+  # Pick-up (before the grasp; RobustDexGrasp-style).
+  "reach_distance": -50.0,  # weighted mean keypoint distance^2 [m^2]
+  "desired_contact": 10.0,
+  "lift": 10.0,
+  "grasp_bonus": 50.0,  # once, on the grasp
+  "table_height": -1.0,  # -log(lowest keypoint height / 2 cm)
+  "object_push": -10.0,  # per metre pushed before the grasp
+  "arm_object": -1.0,
+  "hand_self": -0.5,
 }
 
 
@@ -181,6 +205,10 @@ def build_e2e_ur5e_env_cfg(
     "wrist_target": ObservationTermCfg(func=emdp.wrist_target, params=goal),
     "tip_error": ObservationTermCfg(func=emdp.tip_error, params=goal),
     "joint_goal": ObservationTermCfg(func=emdp.joint_goal, params=goal),
+    # Pick-up: the grasped latch and the hand keypoints' distances to the
+    # object surface (frozen once grasped).
+    "grasped": ObservationTermCfg(func=emdp.grasped_flag, params=goal),
+    "keypoint_distance": ObservationTermCfg(func=emdp.keypoint_distance, params=goal),
     "actions": ObservationTermCfg(func=mdp.last_action),
   }
   observations = {
@@ -217,6 +245,7 @@ def build_e2e_ur5e_env_cfg(
       cone_deg=45.0,
       twist_deg=60.0,
       cone_yaw_deg=180.0,
+      start_grasped=start == "held",
     )
   }
 
@@ -292,10 +321,40 @@ def build_e2e_ur5e_env_cfg(
       weight=w["hand_table_force"],
       params={"sensor_name": "hand_table", "free_force": HAND_TABLE_FREE_FORCE},
     ),
+    # Pick-up, before the grasp (the goal terms above wait for it).
+    "reach_distance": RewardTermCfg(
+      func=emdp.reach_distance, weight=w["reach_distance"], params=goal
+    ),
+    "desired_contact": RewardTermCfg(
+      func=emdp.desired_contact, weight=w["desired_contact"], params=goal
+    ),
+    "lift": RewardTermCfg(func=emdp.lift, weight=w["lift"], params=goal),
+    "grasp_bonus": RewardTermCfg(
+      func=emdp.grasp_bonus, weight=w["grasp_bonus"], params=goal
+    ),
+    "table_height": RewardTermCfg(
+      func=emdp.table_height,
+      weight=w["table_height"],
+      params={**goal, "table_top": TABLE_TOP},
+    ),
+    "object_push": RewardTermCfg(
+      func=emdp.object_push, weight=w["object_push"], params=goal
+    ),
+    "arm_object": RewardTermCfg(
+      func=emdp.table_contact,
+      weight=w["arm_object"],
+      params={"sensor_name": "arm_object"},
+    ),
+    "hand_self": RewardTermCfg(
+      func=emdp.table_contact,
+      weight=w["hand_self"],
+      params={"sensor_name": "hand_self"},
+    ),
     "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.01),
   }
 
   table = ContactMatch(mode="geom", pattern="table", entity="robot")
+  obj = ContactMatch(mode="subtree", pattern="cube", entity="object")
   sensors = (
     ContactSensorCfg(
       name="arm_table",
@@ -310,6 +369,36 @@ def build_e2e_ur5e_env_cfg(
       secondary=table,
       fields=("found", "force"),
       reduce="netforce",
+    ),
+    # Pick-up contacts: each hand body with the object (desired), the arm
+    # with the object and the fingers with each other (undesired), the
+    # object with the table (the grasped latch waits for none).
+    ContactSensorCfg(
+      name="finger_object",
+      primary=ContactMatch(mode="body", pattern=_full(HAND_BODIES)),
+      secondary=obj,
+      fields=("found",),
+    ),
+    ContactSensorCfg(
+      name="arm_object",
+      primary=ContactMatch(
+        mode="body", pattern=(*ARM_LINKS, "wrist_3_link"), entity="robot"
+      ),
+      secondary=obj,
+      fields=("found",),
+    ),
+    ContactSensorCfg(
+      name="hand_self",
+      primary=ContactMatch(mode="body", pattern=_full(FINGER_LINKS)),
+      # The whole hand (the palm's subtree): finger-finger and finger-palm.
+      secondary=ContactMatch(mode="subtree", pattern=_full(("right_palm_link",))[0]),
+      fields=("found",),
+    ),
+    ContactSensorCfg(
+      name="object_table",
+      primary=ContactMatch(mode="subtree", pattern="cube", entity="object"),
+      secondary=table,
+      fields=("found",),
     ),
   )
 
@@ -333,6 +422,11 @@ def build_e2e_ur5e_env_cfg(
       func=emdp.table_force_above,
       params={"sensor_name": "hand_table", "force": HAND_TABLE_MAX_FORCE},
     ),
+    # Pick-up: grasped, then back on the table; the hand wandered off.
+    "dropped_after_grasp": TerminationTermCfg(
+      func=emdp.dropped_after_grasp, params=goal
+    ),
+    "hand_far": TerminationTermCfg(func=emdp.hand_far, params=goal),
   }
 
   robot = get_ur5e_hand2_cfg(table=True)

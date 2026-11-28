@@ -23,6 +23,7 @@ from mjlab.envs.mdp.events import resolve_env_ids
 from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import (
+  matrix_from_quat,
   quat_apply,
   quat_apply_inverse,
   quat_error_magnitude,
@@ -341,6 +342,19 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
     self._pad_depth = HAND2_TIP_PAD_DEPTH
     for k in ("wrist_pos_error", "wrist_ori_error", "tip_error", "joint_error"):
       self.metrics[k] = torch.zeros(self.num_envs, device=dev)
+    self.metrics["grasped"] = torch.zeros(self.num_envs, device=dev)
+    self.pickup = PickupState(self, cfg.start_grasped)
+
+  def reset(self, env_ids: torch.Tensor | slice | None) -> dict[str, float]:
+    extras = super().reset(env_ids)
+    self.pickup.reset(env_ids)
+    return extras
+
+  def grasped_gate(self) -> torch.Tensor:
+    """1 where the object is grasped (the goal-grasp / pose / press terms
+    count from then on), else 0."""
+    self.pickup.update()
+    return self.pickup.grasped.float()
 
   def _resample_command(self, env_ids: torch.Tensor) -> None:
     super()._resample_command(env_ids)
@@ -428,6 +442,7 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
     self.metrics["joint_error"] = _weighted_mean(
       self.joint_errors().amax(-1), self.joint_weights
     )
+    self.metrics["grasped"] = self.pickup.grasped.float()
 
   def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
     super()._debug_vis_impl(visualizer)
@@ -448,6 +463,9 @@ class E2EGoalCommandCfg(ObjectPoseGoalCommandCfg):
   robot_name: str = "robot"
   palm_body: str = "right_palm_link"
   tip_site_pattern: str = ".*_finger[1-5]_tip"
+  # The episode starts with the object held (the goal terms count at once)
+  # or on the table (they wait for the pick-up's grasped latch).
+  start_grasped: bool = True
 
   def build(self, env: ManagerBasedRlEnv) -> E2EGoalCommand:
     return E2EGoalCommand(self, env)
@@ -485,8 +503,9 @@ def wrist_position(
   env, command_name: str = "object_goal", bound: float = 0.02, margin: float = 0.5
 ) -> torch.Tensor:
   """Stage 1: the palm towards its grasp pose (linear tolerance)."""
-  wp, _ = _cmd(env, command_name).wrist_errors()
-  return tolerance_linear(wp, bounds=(0.0, bound), margin=margin)
+  cmd = _cmd(env, command_name)
+  wp, _ = cmd.wrist_errors()
+  return cmd.grasped_gate() * tolerance_linear(wp, bounds=(0.0, bound), margin=margin)
 
 
 def wrist_orientation(
@@ -496,14 +515,15 @@ def wrist_orientation(
   cmd = _cmd(env, command_name)
   pos_gate, _ = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
   _, wo = cmd.wrist_errors()
-  return pos_gate * tolerance_linear(wo, bounds=(0.0, bound), margin=margin)
+  r = pos_gate * tolerance_linear(wo, bounds=(0.0, bound), margin=margin)
+  return cmd.grasped_gate() * r
 
 
 def grasp_tip(env, command_name: str = "object_goal") -> torch.Tensor:
   """Stage 3a: fingertips on their targets, gated by the wrist pose."""
   cmd = _cmd(env, command_name)
   pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
-  return pos_gate * ori_gate * _tip_score(cmd)
+  return cmd.grasped_gate() * pos_gate * ori_gate * _tip_score(cmd)
 
 
 def grasp_joint(
@@ -529,6 +549,7 @@ def grasp_joint(
       f"joint_importance has {importance.shape[0]} values, fingers have "
       f"{err.shape[-1]} joints"
     )
+  gate = gate * cmd.grasped_gate()
   if joint_reduce == "max":
     per_finger = torch.exp(-(err * importance).amax(-1) / scale)
     return gate * _weighted_mean(per_finger, cmd.joint_weights)
@@ -555,6 +576,7 @@ def object_goal_position(
   the grasp holds (wrist pose x fingertips), for starts off the object."""
   cmd = _cmd(env, command_name)
   r = tolerance_linear(cmd.metrics["pos_error"], bounds=(0.0, bound), margin=margin)
+  r = r * cmd.grasped_gate()
   return _grasp_gate(cmd) * r if gated else r
 
 
@@ -568,6 +590,7 @@ def object_goal_orientation(
   """The object at its base-frame goal orientation (``gated`` as above)."""
   cmd = _cmd(env, command_name)
   r = tolerance_linear(cmd.metrics["ori_error"], bounds=(0.0, bound), margin=margin)
+  r = r * cmd.grasped_gate()
   return _grasp_gate(cmd) * r if gated else r
 
 
@@ -595,7 +618,7 @@ def press(
     & (cmd.metrics["ori_error"] < ori_bound)
     & (tip < tip_bound)
   )
-  return gate.float() * depth
+  return gate.float() * depth * cmd.grasped_gate()
 
 
 def wrist_target(env, command_name: str = "object_goal") -> torch.Tensor:
@@ -935,3 +958,275 @@ def reset_pregrasp(
   quat_w = quat_mul(base_quat, quat_b)
   obj.write_root_link_pose_to_sim(torch.cat((pos_w, quat_w), -1), env_ids=env_ids)
   obj.write_root_link_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)
+  # Where it starts (the pick-up's push penalty and lift).
+  spawn = env.__dict__.setdefault(
+    "_e2e_spawn_pos", torch.zeros(env.num_envs, 3, device=dev)
+  )
+  spawn[env_ids] = pos_w
+
+
+# -- pick-up phase (RobustDexGrasp-style rewards) --------------------------
+#
+# From a pre-grasp start the episode first has to pick the object up:
+# shape-aware distances from hand keypoints to the object surface, finger
+# contacts, a table-height penalty, a push penalty and a lift term. The
+# object counts as grasped once it is off the table (no object-table
+# contact) held by the thumb and another finger for GRASP_HOLD_STEPS; from
+# then on the goal-grasp / goal-pose / press rewards take over (gated by
+# ``grasped``) and the distance terms freeze at their last value.
+
+# Hand keypoints: (body, offset in the body frame, weight); fingertips (pad
+# points on the tip sites) weigh 2.0 as in RobustDexGrasp, the rest 0.5.
+HAND_KEYPOINT_BODIES = (
+  ("right_palm_link", (0.0, 0.0, -0.04), 0.5),
+  ("right_palm_link", (0.0, 0.0, -0.08), 0.5),
+  *(
+    (f"right_finger{f}_link{k}", (0.0, 0.0, 0.0), 0.5)
+    for f in range(1, 6)
+    for k in (2, 3, 4)
+  ),
+)
+TIP_KEYPOINT_WEIGHT = 2.0
+GRASP_HOLD_STEPS = 10  # 0.2 s at 50 Hz
+# Desired-contact weights per hand body (RobustDexGrasp: fingertip 6.0,
+# other links 1.5).
+TIP_LINK_CONTACT_WEIGHT = 6.0
+LINK_CONTACT_WEIGHT = 1.5
+
+
+def _sdf_box(p: torch.Tensor, half: torch.Tensor) -> torch.Tensor:
+  q = p.abs() - half
+  return q.clamp_min(0.0).norm(dim=-1) + q.amax(-1).clamp_max(0.0)
+
+
+def _sdf_cylinder(p: torch.Tensor, size: torch.Tensor) -> torch.Tensor:
+  d = torch.stack(
+    (p[..., :2].norm(dim=-1) - size[..., 0], p[..., 2].abs() - size[..., 1]), -1
+  )
+  return d.clamp_min(0.0).norm(dim=-1) + d.amax(-1).clamp_max(0.0)
+
+
+class PickupState:
+  """Per-env pick-up bookkeeping for an E2EGoalCommand: hand keypoints, the
+  object's part SDF, the grasped latch, the spawn position, frozen
+  distances."""
+
+  def __init__(self, cmd: "E2EGoalCommand", start_grasped: bool):
+    from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
+      ARTICULATIONS,
+      COMPOUND_OBJECTS,
+      _parts_com,
+    )
+    from wuji_mjlab.assets.robots.wuji_hand2.hand2_geometry import (
+      HAND2_TIP_PAD_POINTS,
+    )
+
+    self.cmd, dev = cmd, cmd.device
+    self.start_grasped = start_grasped
+    robot, obj = cmd.robot, cmd.object
+    t = lambda a: torch.as_tensor(np.asarray(a, dtype=np.float32), device=dev)  # noqa: E731
+    self.kp_body = torch.tensor(
+      [robot.find_bodies(b)[0][0] for b, _, _ in HAND_KEYPOINT_BODIES], device=dev
+    )
+    self.kp_offset = t([o for _, o, _ in HAND_KEYPOINT_BODIES])
+    self.tip_pad = t(HAND2_TIP_PAD_POINTS)
+    self.kp_weight = t(
+      [w for _, _, w in HAND_KEYPOINT_BODIES] + [TIP_KEYPOINT_WEIGHT] * 5
+    )
+    # Object parts in their body's frame (the env bodies sit at the parts' COM;
+    # moving parts on child bodies at the same rest frame).
+    parts = COMPOUND_OBJECTS[cmd.cfg.compound]()
+    com = _parts_com(parts)
+    owner = {}
+    for joint in ARTICULATIONS.get(cmd.cfg.compound, ()):
+      for k in joint.parts:
+        owner[k] = f"cube_{joint.name}"
+    names = obj.body_names
+    self.part_body = torch.tensor(
+      [names.index(owner.get(i, "cube")) for i in range(len(parts))], device=dev
+    )
+    self.part_pos = t([np.asarray(p.pos) - com for p in parts])
+    self.part_rot_t = matrix_from_quat(t([p.quat for p in parts])).transpose(-1, -2)
+    self.part_box = torch.tensor([p.kind == "box" for p in parts], device=dev)
+    self.part_size = t([(list(p.size) + [0.0, 0.0, 0.0])[:3] for p in parts])
+    n = cmd.num_envs
+    self.grasped = torch.full((n,), start_grasped, dtype=torch.bool, device=dev)
+    self.grasped_now = torch.zeros(n, dtype=torch.bool, device=dev)
+    self.hold = torch.zeros(n, dtype=torch.long, device=dev)
+    self.spawn_pos = torch.zeros(n, 3, device=dev)
+    self.sdf = torch.zeros(n, self.kp_weight.shape[0], device=dev)
+    self._step = -1
+
+  def reset(self, env_ids: torch.Tensor) -> None:
+    self.grasped[env_ids] = self.start_grasped
+    self.grasped_now[env_ids] = False
+    self.hold[env_ids] = 0
+    spawn = self.cmd._env.__dict__.get("_e2e_spawn_pos")
+    self.spawn_pos[env_ids] = (
+      spawn[env_ids]
+      if spawn is not None
+      else self.cmd.object.data.root_link_pos_w[env_ids]
+    )
+    self.sdf[env_ids] = 0.0
+
+  # -- geometry ------------------------------------------------------------
+  def keypoints_w(self) -> torch.Tensor:
+    """[N, K, 3] hand keypoints (palm and finger links, then fingertips)."""
+    robot = self.cmd.robot
+    bpos = robot.data.body_link_pos_w[:, self.kp_body]
+    bquat = robot.data.body_link_quat_w[:, self.kp_body]
+    links = bpos + quat_apply(bquat, self.kp_offset.expand(bpos.shape[0], -1, -1))
+    spos = robot.data.site_pos_w[:, self.cmd.tip_sites]
+    squat = robot.data.site_quat_w[:, self.cmd.tip_sites]
+    tips = spos + quat_apply(squat, self.tip_pad.expand(spos.shape[0], -1, -1))
+    return torch.cat((links, tips), 1)
+
+  def _sdf(self, ids: torch.Tensor) -> torch.Tensor:
+    """[n, K] signed distance of each keypoint to the object surface."""
+    kp = self.keypoints_w()[ids]  # [n, K, 3]
+    obj = self.cmd.object
+    bpos = obj.data.body_link_pos_w[ids][:, self.part_body]  # [n, P, 3]
+    brot = matrix_from_quat(obj.data.body_link_quat_w[ids][:, self.part_body])
+    rel = kp[:, :, None] - bpos[:, None]  # [n, K, P, 3]
+    p_body = torch.einsum("npji,nkpj->nkpi", brot, rel)
+    p = torch.einsum("pij,nkpj->nkpi", self.part_rot_t, p_body - self.part_pos)
+    d = torch.where(
+      self.part_box, _sdf_box(p, self.part_size), _sdf_cylinder(p, self.part_size)
+    )
+    return d.amin(-1)
+
+  # -- per step ------------------------------------------------------------
+  def update(self) -> None:
+    """Once per step: the grasp latch and the keypoint distances (only for
+    envs not yet grasped; the others keep their last values)."""
+    env = self.cmd._env
+    step = int(env.common_step_counter)
+    if step == self._step:
+      return
+    self._step = step
+    touching_table = (env.scene["object_table"].data.found > 0).any(-1)
+    held = self.thumb_and_finger()
+    self.hold = torch.where(~touching_table & held, self.hold + 1, 0)
+    newly = ~self.grasped & (self.hold >= GRASP_HOLD_STEPS)
+    self.grasped_now = newly
+    self.grasped |= newly
+    ids = (~self.grasped).nonzero().squeeze(-1)
+    if ids.numel():
+      self.sdf[ids] = self._sdf(ids)
+
+  def finger_contacts(self) -> torch.Tensor:
+    """[N, B] hand bodies (finger_object sensor order) touching the object."""
+    return env_sensor_found(self.cmd._env, "finger_object") > 0
+
+  def thumb_and_finger(self) -> torch.Tensor:
+    found = self.finger_contacts()
+    names = self.cmd._env.scene["finger_object"].primary_names
+    thumb = torch.tensor(["finger1" in n for n in names], device=found.device)
+    other = torch.tensor(
+      ["finger" in n and "finger1" not in n for n in names], device=found.device
+    )
+    return (found & thumb).any(-1) & (found & other).any(-1)
+
+
+def env_sensor_found(env, name: str) -> torch.Tensor:
+  return env.scene[name].data.found
+
+
+def _pickup(env, command_name: str) -> PickupState:
+  cmd = _cmd(env, command_name)
+  cmd.pickup.update()
+  return cmd.pickup
+
+
+def reach_distance(env, command_name: str = "object_goal") -> torch.Tensor:
+  """Weighted mean over hand keypoints of (distance to the object surface)^2
+  [m^2] (a penalty; frozen once grasped)."""
+  pu = _pickup(env, command_name)
+  d2 = pu.sdf.clamp_min(0.0).square()
+  return (d2 * pu.kp_weight).sum(-1) / pu.kp_weight.sum()
+
+
+def desired_contact(env, command_name: str = "object_goal") -> torch.Tensor:
+  """Weighted share of hand bodies touching the object (the fingertip links
+  and pads 6.0, other links and the palm 1.5); 1 once grasped."""
+  pu = _pickup(env, command_name)
+  found = pu.finger_contacts().float()
+  names = env.scene["finger_object"].primary_names
+  w = torch.tensor(
+    [
+      TIP_LINK_CONTACT_WEIGHT
+      if n.endswith(("link4", "tip_sensor"))
+      else LINK_CONTACT_WEIGHT
+      for n in names
+    ],
+    device=found.device,
+  )
+  r = (found * w).sum(-1) / w.sum()
+  return torch.where(pu.grasped, torch.ones_like(r), r)
+
+
+def lift(env, command_name: str = "object_goal", height: float = 0.1) -> torch.Tensor:
+  """Object height above its spawn / ``height`` (0..1) while the thumb and
+  another finger hold it; 1 once grasped."""
+  pu = _pickup(env, command_name)
+  z = pu.cmd.object.data.root_link_pos_w[:, 2] - pu.spawn_pos[:, 2]
+  r = (z / height).clamp(0.0, 1.0) * pu.thumb_and_finger().float()
+  return torch.where(pu.grasped, torch.ones_like(r), r)
+
+
+def grasp_bonus(env, command_name: str = "object_goal") -> torch.Tensor:
+  """1 on the step the object becomes grasped."""
+  return _pickup(env, command_name).grasped_now.float()
+
+
+def table_height(
+  env, command_name: str = "object_goal", table_top: float = 0.2, margin: float = 0.02
+) -> torch.Tensor:
+  """-log(lowest hand keypoint height over the table / margin), 0 above
+  ``margin`` (a penalty, log(20) at 1 mm)."""
+  pu = _pickup(env, command_name)
+  base_pos, base_quat = _base_pose(env)
+  kp = pu.keypoints_w()
+  h = quat_apply_inverse(
+    base_quat[:, None].expand(-1, kp.shape[1], -1), kp - base_pos[:, None]
+  )[..., 2]
+  low = (h.amin(-1) - table_top).clamp(1e-3, margin)
+  return -torch.log(low / margin)
+
+
+def object_push(
+  env, command_name: str = "object_goal", dead_band: float = 0.03
+) -> torch.Tensor:
+  """Horizontal distance [m] the object moved from its spawn beyond
+  ``dead_band`` (it settles a little on its own) before it is grasped (a
+  penalty)."""
+  pu = _pickup(env, command_name)
+  moved = (pu.cmd.object.data.root_link_pos_w[:, :2] - pu.spawn_pos[:, :2]).norm(dim=-1)
+  moved = (moved - dead_band).clamp_min(0.0)
+  return torch.where(pu.grasped, torch.zeros_like(moved), moved)
+
+
+def grasped_flag(env, command_name: str = "object_goal") -> torch.Tensor:
+  """[N, 1] the grasped latch (observation)."""
+  return _pickup(env, command_name).grasped.float()[:, None]
+
+
+def keypoint_distance(env, command_name: str = "object_goal") -> torch.Tensor:
+  """[N, K] hand keypoint distances to the object surface (observation;
+  frozen once grasped)."""
+  return _pickup(env, command_name).sdf
+
+
+def dropped_after_grasp(env, command_name: str = "object_goal") -> torch.Tensor:
+  """Grasped, then back on the table."""
+  pu = _pickup(env, command_name)
+  return pu.grasped & (env.scene["object_table"].data.found > 0).any(-1)
+
+
+def hand_far(
+  env, command_name: str = "object_goal", max_distance: float = 0.4
+) -> torch.Tensor:
+  """Not grasped and the nearest hand keypoint more than ``max_distance``
+  [m] from the object."""
+  pu = _pickup(env, command_name)
+  return ~pu.grasped & (pu.sdf.amin(-1) > max_distance)
