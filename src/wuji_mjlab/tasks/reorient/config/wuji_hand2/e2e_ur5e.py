@@ -131,8 +131,15 @@ REWARD_WEIGHTS = {
 
 
 def build_e2e_ur5e_env_cfg(
-  object_name: str = "stapler_pd", num_envs: int = 4096, play: bool = False
+  object_name: str = "stapler_pd",
+  num_envs: int = 4096,
+  play: bool = False,
+  init_grasps: tuple[str, ...] | None = None,
+  goal_grasp: str | None = None,
 ) -> ManagerBasedRlEnvCfg:
+  """The env for ``object_name``: starting grasps ``init_grasps`` (grasp
+  set folders; default INIT_GRASPS) and the goal grasp set ``goal_grasp``
+  (default GOAL_GRASPS)."""
   if object_name not in OBJECTS:
     raise ValueError(f"e2e ur5e: object {object_name!r} not in {OBJECTS}")
   joints = ARTICULATIONS[object_name]
@@ -186,7 +193,7 @@ def build_e2e_ur5e_env_cfg(
       resampling_time_range=(1.0e9, 1.0e9),  # one goal per episode
       debug_vis=True,
       compound=object_name,
-      grasp_folder=str(GOAL_GRASPS[object_name]),
+      grasp_folder=str(goal_grasp or GOAL_GRASPS[object_name]),
       goal_range=GOAL_RANGE,
       orientation="cone",  # x axis within 45 deg of the base -x, roll +-60 deg
       cone_deg=45.0,
@@ -214,7 +221,7 @@ def build_e2e_ur5e_env_cfg(
     "reset_held": EventTermCfg(
       func=emdp.reset_held_at_home,
       mode="reset",
-      params={"grasp_sets": (str(INIT_GRASPS[object_name]),)},
+      params={"grasp_sets": tuple(init_grasps or (str(INIT_GRASPS[object_name]),))},
     ),
   }
 
@@ -324,8 +331,9 @@ def build_e2e_ur5e_env_cfg(
       azimuth=200.0,
     ),
     sim=SimulationCfg(
-      nconmax=150,
-      njmax=1500,
+      # Random actions peak at ~40 contacts / ~110 constraints per world.
+      nconmax=96,
+      njmax=512,
       mujoco=MujocoCfg(
         timestep=0.005,
         iterations=10,
@@ -336,4 +344,33 @@ def build_e2e_ur5e_env_cfg(
     ),
     decimation=4,  # 50 Hz
     episode_length_s=10.0,
+  )
+
+
+def build_e2e_ur5e_stage_env_cfg(
+  training,
+  stage_index: int,
+  play: bool = False,
+  wrist: bool = False,
+  glove: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """The env for one stage of a grasp-stage training file (scripts/train/
+  train_stages.py --task e2e_ur5e): its object (a compound in OBJECTS), its
+  initial grasp sets as the starting grasps, its goal grasp set. The wrist
+  and glove options of the grasp stage do not apply (the arm carries the
+  bare hand)."""
+  if wrist or glove:
+    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  stage = training.stages[stage_index]
+  (obj,) = stage.objects
+  if obj.kind != "compound":
+    raise NotImplementedError("e2e ur5e: mesh objects are not supported")
+  goals = stage.goal_set_folders[obj.name]
+  if len(goals) != 1:
+    raise ValueError(f"e2e ur5e: one goal grasp set per stage, got {len(goals)}")
+  return build_e2e_ur5e_env_cfg(
+    obj.compound,
+    play=play,
+    init_grasps=tuple(str(f) for f in stage.init_set_folders[obj.name]),
+    goal_grasp=str(goals[0]),
   )

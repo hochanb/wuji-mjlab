@@ -1,0 +1,34 @@
+# E2E on the UR5e, spray_pd: held at the arm's home pose in the spray_pd m2o
+# curriculum's initial grasps (spray_pd_dex_3k_trig/init_stage1-5; not in git),
+# towards the goal grasp goal_trigger (the m2o goal) and a base-frame goal
+# pose, then the press. 5 stages x 2000 iterations.
+version: 1
+hand: wuji_hand2_right
+encoding: {name: none, dim: 0}
+object_root: ../objects
+stages:
+  - name: stage1
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage1]}
+    goal_grasps: {spray_pd: [grasps/goal_trigger]}
+    advance: {after_iterations: 2000}
+  - name: stage2
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage2]}
+    goal_grasps: {spray_pd: [grasps/goal_trigger]}
+    advance: {after_iterations: 2000}
+  - name: stage3
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage3]}
+    goal_grasps: {spray_pd: [grasps/goal_trigger]}
+    advance: {after_iterations: 2000}
+  - name: stage4
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage4]}
+    goal_grasps: {spray_pd: [grasps/goal_trigger]}
+    advance: {after_iterations: 2000}
+  - name: stage5
+    objects: [spray_pd]
+    init_grasps: {spray_pd: [grasps/spray_pd_dex_3k_trig/init_stage5]}
+    goal_grasps: {spray_pd: [grasps/goal_trigger]}
+    advance: {after_iterations: 2000}

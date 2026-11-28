@@ -2,9 +2,10 @@
 # Copyright 2026 Wuji Technology Co., Ltd.
 """Train a grasp-stage task with PPO through the stages of a training file.
 
-``--task`` picks the env built for each stage: ``grasp_stage`` (default) or
-``e2e`` (config/wuji_hand2/e2e.py, the grasp-stage env with the e2e changes);
-each logs under its own experiment name.
+``--task`` picks the env built for each stage: ``grasp_stage`` (default),
+``e2e`` (config/wuji_hand2/e2e.py, the grasp-stage env with the e2e changes)
+or ``e2e_ur5e`` (config/wuji_hand2/e2e_ur5e.py, the hand on a UR5e holding
+the stage's object); each logs under its own experiment name.
 
 Each stage gets a freshly built env (``env.close()`` then a new env for the
 next stage's objects and grasps); the policy, optimiser and iteration count
@@ -49,6 +50,10 @@ from mjlab.utils.torch import configure_torch_backends
 from wuji_mjlab.rl.runner import WujiOnPolicyRunner
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import TASK as E2E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
+from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import TASK as E2E_UR5E_TASK
+from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import (
+  build_e2e_ur5e_stage_env_cfg,
+)
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
   EXAMPLE_TRAINING,
   build_stage_env_cfg,
@@ -65,6 +70,7 @@ from wuji_mjlab.utils.override_utils import apply_overrides
 TASKS = {
   "grasp_stage": ("WujiHand2_GraspStage_50Hz", build_stage_env_cfg),
   "e2e": (E2E_TASK, build_e2e_env_cfg),
+  "e2e_ur5e": (E2E_UR5E_TASK, build_e2e_ur5e_stage_env_cfg),
 }
 
 

@@ -492,3 +492,19 @@ register_mjlab_task(
   rl_cfg=_wrist_rl_cfg(_E2E_EXPERIMENT, "E2E_Hand2_50Hz"),
   runner_cls=WujiOnPolicyRunner,
 )
+
+
+# E2E on the UR5e: the hand on a UR5e arm over a table, holding the object
+# (e2e_ur5e.py); trained through the stages of a grasp-stage training file
+# (train_stages.py --task e2e_ur5e).
+from .e2e_ur5e import EXPERIMENT_NAME as _E2E_UR5E_EXPERIMENT  # noqa: E402
+from .e2e_ur5e import TASK as _E2E_UR5E_TASK  # noqa: E402
+from .e2e_ur5e import build_e2e_ur5e_env_cfg  # noqa: E402
+
+register_mjlab_task(
+  task_id=_E2E_UR5E_TASK,
+  env_cfg=build_e2e_ur5e_env_cfg(),
+  play_env_cfg=build_e2e_ur5e_env_cfg(play=True),
+  rl_cfg=_wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "E2E_UR5e_Hand2_50Hz"),
+  runner_cls=WujiOnPolicyRunner,
+)
