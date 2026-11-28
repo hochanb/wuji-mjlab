@@ -134,6 +134,10 @@ def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
       priority=1,
       solref=[0.01, 1.0],
       solimp=[0.95, 0.99, 0.001, 0.5, 2.0],
+      # Rolling friction (condim 6, 2 mm): a spray lying on its side settles
+      # instead of rolling off (moved > 5 cm in 2 s: 38 % -> 18 %).
+      condim=6,
+      friction=[1.0, 0.005, 0.002],
     )
   for key in list(ur.keys):  # Menagerie's arm-only keyframe; ``home`` below
     ur.delete(key)

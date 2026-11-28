@@ -727,3 +727,211 @@ def object_too_fast(
   lin = obj.data.root_link_lin_vel_w.norm(dim=-1)
   ang = obj.data.root_link_ang_vel_w.norm(dim=-1)
   return (lin > max_lin_vel) | (ang > max_ang_vel) | ~torch.isfinite(lin + ang)
+
+
+# -- start: the hand near the object on the table (pre-grasp) --------------
+
+_BOX_SIGNS = np.array(np.meshgrid([-1, 1], [-1, 1], [-1, 1])).reshape(3, -1).T
+# Palm frame: the palm faces +y, the fingers point along -z (the Dexonomy
+# grasps put the object at (0.01, 0.075, -0.074) on average: 7.5 cm in front
+# of the palm, 7.4 cm along the fingers). The grasp centre on the palm:
+PALM_GRASP_POINT = (0.0, 0.0, -0.074)
+
+
+def _frame_from_facing(facing: np.ndarray, yaw: float) -> np.ndarray:
+  """A palm rotation whose +y axis (the palm normal) is ``facing`` (unit),
+  turned by ``yaw`` about it."""
+  y = facing / np.linalg.norm(facing)
+  ref = np.array([1.0, 0.0, 0.0]) if abs(y[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+  z = np.cross(ref, y)
+  z /= np.linalg.norm(z)
+  x = np.cross(y, z)
+  c, s = np.cos(yaw), np.sin(yaw)
+  return np.column_stack((c * x + s * z, y, -s * x + c * z))
+
+
+def pregrasp_table(
+  env,
+  arm_joints: tuple[str, ...],
+  x_range: tuple[float, float],
+  y_range: tuple[float, float],
+  target_z: float,
+  distance: tuple[float, float],
+  cone_deg: float,
+  count: int = 2048,
+  seed: int = 0,
+  clearance: float = 0.01,
+  palm_body: str = "right_palm_link",
+  robot_cfg: SceneEntityCfg = _ROBOT,
+  object_cfg: SceneEntityCfg = _OBJECT,
+) -> dict[str, torch.Tensor]:
+  """Arm configurations putting the hand in a pre-grasp over the table,
+  solved once (CPU, damped least squares from the default pose) and cached:
+  a target point drawn over the table (x, y in the ranges, ``target_z``), the
+  palm (its normal, +y) facing it within ``cone_deg`` of straight down, any
+  turn about that direction, ``distance`` [m] between the target and the
+  palm's grasp centre (PALM_GRASP_POINT) along the normal. Rows that miss the pose (>5 mm, >0.05 rad), touch the table, add
+  contacts or bring a robot collision geom over the table (its bounding box)
+  within ``clearance`` [m] of its top are dropped. Returns ``arm_q`` [K, 6] and ``target`` [K, 3]
+  (base frame)."""
+  key = (
+    "e2e_pregrasp",
+    arm_joints,
+    x_range,
+    y_range,
+    target_z,
+    distance,
+    cone_deg,
+    count,
+    seed,
+    clearance,
+  )
+  cache = env.__dict__.setdefault("_e2e_cache", {})
+  if key in cache:
+    return cache[key]
+  m = env.sim.mj_model
+  robot: Entity = env.scene[robot_cfg.name]
+  obj: Entity = env.scene[object_cfg.name]
+  d = mujoco.MjData(m)
+  d.qpos[robot.indexing.joint_q_adr.cpu().numpy()] = (
+    robot.data.default_joint_pos[0].cpu().numpy()
+  )
+  free = obj.indexing.free_joint_q_adr.cpu().numpy()
+  d.qpos[free[:3]] = (5.0, 5.0, 5.0)  # the object out of the way
+  arm = [robot.find_joints(n)[0][0] for n in arm_joints]
+  qadr = robot.indexing.joint_q_adr.cpu().numpy()[arm]
+  dadr = robot.indexing.joint_v_adr.cpu().numpy()[arm]
+  lo = m.jnt_range[[m.dof_jntid[a] for a in dadr], 0]
+  hi = m.jnt_range[[m.dof_jntid[a] for a in dadr], 1]
+  palm = int(robot.indexing.body_ids[robot.find_bodies(palm_body)[0][0]])
+  table = m.geom("robot/table").id
+  table_top = float(m.geom_pos[table][2] + m.geom_size[table][2])
+  table_xy, table_half = m.geom_pos[table][:2], m.geom_size[table][:2]
+  # Robot collision geoms, for the table clearance.
+  robot_bodies = set(robot.indexing.body_ids.cpu().tolist())
+  robot_geoms = np.array(
+    [
+      g
+      for g in range(m.ngeom)
+      if g != table
+      and m.geom_bodyid[g] in robot_bodies
+      and (m.geom_contype[g] or m.geom_conaffinity[g])
+    ]
+  )
+  q_home = d.qpos[qadr].copy()
+  mujoco.mj_forward(m, d)
+  base_contacts = int(d.ncon)
+  rng = np.random.default_rng(seed)
+  grasp_pt = np.asarray(PALM_GRASP_POINT)
+  jacp, jacr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+  rows_q, rows_t = [], []
+  for _ in range(count):
+    target = np.array([rng.uniform(*x_range), rng.uniform(*y_range), target_z])
+    # The facing direction: within the cone around straight down.
+    cos_a = rng.uniform(np.cos(np.radians(cone_deg)), 1.0)
+    phi = rng.uniform(-np.pi, np.pi)
+    sin_a = np.sqrt(1.0 - cos_a**2)
+    facing = np.array([sin_a * np.cos(phi), sin_a * np.sin(phi), -cos_a])
+    rot = _frame_from_facing(facing, rng.uniform(-np.pi, np.pi))
+    dist = rng.uniform(*distance)
+    # target = palm + R (grasp_pt + (0, dist, 0)): dist in front of the palm.
+    palm_pos = target - rot @ (grasp_pt + np.array([0.0, dist, 0.0]))
+    palm_quat = np.empty(4)
+    mujoco.mju_mat2Quat(palm_quat, rot.ravel())
+    d.qpos[qadr] = q_home
+    err_p = err_r = np.inf
+    for _ in range(150):
+      mujoco.mj_kinematics(m, d)
+      mujoco.mj_comPos(m, d)
+      e_pos = palm_pos - d.xpos[palm]
+      e_loc = np.empty(3)
+      mujoco.mju_subQuat(e_loc, palm_quat, d.xquat[palm])
+      e_rot = d.xmat[palm].reshape(3, 3) @ e_loc
+      err_p, err_r = np.linalg.norm(e_pos), np.linalg.norm(e_rot)
+      if err_p < 1e-3 and err_r < 1e-2:
+        break
+      mujoco.mj_jacBody(m, d, jacp, jacr, palm)
+      jac = np.vstack((jacp, jacr))[:, dadr]
+      e = np.concatenate((e_pos, e_rot))
+      dq = jac.T @ np.linalg.solve(jac @ jac.T + 0.05**2 * np.eye(6), e)
+      d.qpos[qadr] = np.clip(d.qpos[qadr] + np.clip(dq, -0.2, 0.2), lo, hi)
+    if err_p > 0.005 or err_r > 0.05:
+      continue
+    mujoco.mj_forward(m, d)
+    touches_table = any(
+      table in (d.contact[i].geom1, d.contact[i].geom2) for i in range(d.ncon)
+    )
+    # Every robot collision geom over the table clear of its top by
+    # ``clearance`` (the arm's base stands beside it, on the floor).
+    rot = d.geom_xmat[robot_geoms].reshape(-1, 3, 3)
+    aabb = m.geom_aabb[robot_geoms]  # (centre, half extents), geom frame
+    corners = d.geom_xpos[robot_geoms, None] + np.einsum(
+      "gij,gkj->gki", rot, aabb[:, None, :3] + _BOX_SIGNS * aabb[:, None, 3:]
+    )
+    over = np.all(
+      (corners[..., :2].max(1) > table_xy - table_half)
+      & (corners[..., :2].min(1) < table_xy + table_half),
+      axis=1,
+    )
+    low = corners[over, :, 2].min() if over.any() else np.inf
+    if touches_table or d.ncon > base_contacts or low < table_top + clearance:
+      continue
+    rows_q.append(d.qpos[qadr].copy())
+    rows_t.append(target)
+  if not rows_q:
+    raise RuntimeError("e2e pre-grasp: no reachable pre-grasp pose")
+  out = {
+    "arm_q": torch.tensor(np.array(rows_q), dtype=torch.float32, device=env.device),
+    "target": torch.tensor(np.array(rows_t), dtype=torch.float32, device=env.device),
+    "arm_ids": arm,
+  }
+  print(f"[e2e] pre-grasp table: {len(rows_q)} of {count} poses reachable", flush=True)
+  cache[key] = out
+  return out
+
+
+def reset_pregrasp(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  table_params: dict,
+  corners: list[list[float]],
+  table_top: float,
+  roll_range: tuple[float, float] = (-math.pi, math.pi),
+  yaw_range: tuple[float, float] = (-math.pi, math.pi),
+  drop_height: float = 0.005,
+  robot_cfg: SceneEntityCfg = _ROBOT,
+  object_cfg: SceneEntityCfg = _OBJECT,
+) -> None:
+  """The object resting on the table at a pre-grasp table row's target
+  (x, y; random roll and yaw, its lowest point ``drop_height`` above the
+  top) and the arm in that row's pre-grasp; the fingers stay at the robot's
+  default (run after the robot joint reset)."""
+  env_ids = resolve_env_ids(env, env_ids)
+  n = len(env_ids)
+  if n == 0:
+    return
+  dev = env.device
+  robot: Entity = env.scene[robot_cfg.name]
+  obj: Entity = env.scene[object_cfg.name]
+  tab = pregrasp_table(env, **table_params)
+  rows = torch.randint(0, tab["arm_q"].shape[0], (n,), device=dev)
+  q = tab["arm_q"][rows]
+  robot.write_joint_state_to_sim(
+    q, torch.zeros_like(q), joint_ids=tab["arm_ids"], env_ids=env_ids
+  )
+  roll = sample_uniform(roll_range[0], roll_range[1], (n,), device=dev)
+  yaw = sample_uniform(yaw_range[0], yaw_range[1], (n,), device=dev)
+  quat_b = quat_from_euler_xyz(roll, torch.zeros_like(roll), yaw)
+  pts = torch.tensor(corners, device=dev)
+  turned = quat_apply(
+    quat_b[:, None].expand(n, pts.shape[0], 4).reshape(-1, 4), pts.repeat(n, 1)
+  ).reshape(n, -1, 3)
+  pos_b = tab["target"][rows].clone()
+  pos_b[:, 2] = table_top + drop_height - turned[..., 2].min(dim=1).values
+  root = robot.data.default_root_state[env_ids]
+  base_pos = root[:, :3] + env.scene.env_origins[env_ids]
+  base_quat = root[:, 3:7]
+  pos_w = base_pos + quat_apply(base_quat, pos_b)
+  quat_w = quat_mul(base_quat, quat_b)
+  obj.write_root_link_pose_to_sim(torch.cat((pos_w, quat_w), -1), env_ids=env_ids)
+  obj.write_root_link_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)

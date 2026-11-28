@@ -74,6 +74,18 @@ INIT_GRASPS = {
   "stapler_pd": _OBJECTS_DIR / "stapler" / "grasps" / "stapler_dex_3k" / "all",
   "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "spray_pd_dex_3k_trig" / "all",
 }
+# Pre-grasp starts (start="pregrasp"): the object on the table over the goal
+# range's x, y; the palm facing it within 45 deg of straight down, its grasp
+# centre 12-25 cm back from a point 4 cm over the table top (IK table, solved
+# once per env build).
+PREGRASP = {
+  "x_range": GOAL_RANGE.x,
+  "y_range": GOAL_RANGE.y,
+  "target_z": TABLE_TOP + 0.04,
+  "distance": (0.12, 0.25),
+  "cone_deg": 45.0,
+  "count": 2048,
+}
 # The object dropped: its origin below this height (base frame) [m].
 DROP_HEIGHT = 0.30
 # Delta action steps at |action| = 1 [rad per 50 Hz step]: 1.5 rad/s for the
@@ -137,10 +149,15 @@ def build_e2e_ur5e_env_cfg(
   play: bool = False,
   init_grasps: tuple[str, ...] | None = None,
   goal_grasp: str | None = None,
+  start: str = "held",
 ) -> ManagerBasedRlEnvCfg:
   """The env for ``object_name``: starting grasps ``init_grasps`` (grasp
   set folders; default INIT_GRASPS) and the goal grasp set ``goal_grasp``
-  (default GOAL_GRASPS)."""
+  (default GOAL_GRASPS). ``start``: "held" (the arm at home holding the
+  object) or "pregrasp" (the object on the table, the hand placed near it by
+  IK, PREGRASP)."""
+  if start not in ("held", "pregrasp"):
+    raise ValueError(f"e2e ur5e: start {start!r} not in ('held', 'pregrasp')")
   if object_name not in OBJECTS:
     raise ValueError(f"e2e ur5e: object {object_name!r} not in {OBJECTS}")
   joints = ARTICULATIONS[object_name]
@@ -223,6 +240,16 @@ def build_e2e_ur5e_env_cfg(
       func=emdp.reset_held_at_home,
       mode="reset",
       params={"grasp_sets": tuple(init_grasps or (str(INIT_GRASPS[object_name]),))},
+    )
+    if start == "held"
+    else EventTermCfg(
+      func=emdp.reset_pregrasp,
+      mode="reset",
+      params={
+        "table_params": {"arm_joints": ARM_JOINTS, **PREGRASP},
+        "corners": emdp.object_corners(object_name),
+        "table_top": TABLE_TOP,
+      },
     ),
   }
 
@@ -292,8 +319,11 @@ def build_e2e_ur5e_env_cfg(
     # off; the env is reset before its observations are read.
     "nan_guard": TerminationTermCfg(func=nan_detection),
     "object_too_fast": TerminationTermCfg(func=emdp.object_too_fast),
+    # Held starts: the object dropped from the hand; table starts: off the
+    # table.
     "object_dropped": TerminationTermCfg(
-      func=emdp.object_below, params={"height": DROP_HEIGHT}
+      func=emdp.object_below,
+      params={"height": DROP_HEIGHT if start == "held" else TABLE_TOP - 0.05},
     ),
     "arm_table": TerminationTermCfg(
       func=emdp.table_touched,
