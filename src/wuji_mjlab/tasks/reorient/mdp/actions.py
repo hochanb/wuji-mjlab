@@ -231,8 +231,15 @@ class JointPositionDeltaAction(JointPositionAction):
     super().__init__(cfg, env)
     self._warmup_steps = warmup_steps(cfg.warmup_time_s, env.step_dt)
     soft_limits = self._entity.data.soft_joint_pos_limits[:, self._target_ids]
-    self._lower_limits = soft_limits[..., 0]
-    self._upper_limits = soft_limits[..., 1]
+    self._lower_limits = soft_limits[..., 0].clone()
+    self._upper_limits = soft_limits[..., 1].clone()
+    # Narrower target ranges for some joints (e.g. no hyperextension).
+    for pattern, (lo, hi) in (cfg.target_limits or {}).items():
+      hits = [i for i, n in enumerate(self._target_names) if re.fullmatch(pattern, n)]
+      if not hits:
+        raise ValueError(f"target_limits: '{pattern}' matches no joint")
+      self._lower_limits[:, hits] = self._lower_limits[:, hits].clamp_min(lo)
+      self._upper_limits[:, hits] = self._upper_limits[:, hits].clamp_max(hi)
     default = self._entity.data.default_joint_pos[:, self._target_ids].clone()
     self._delta = torch.full(
       (len(self._target_names),), cfg.delta_scale, device=self.device
@@ -282,6 +289,8 @@ class JointPositionDeltaActionCfg(JointPositionActionCfg):
   delta_scale: float = 0.05  # rad per step at |action| = 1
   # {joint regex: rad per step} overriding delta_scale for those joints.
   joint_delta_scale: dict[str, float] | None = None
+  # {joint regex: (lo, hi) rad}: target range within the soft limits.
+  target_limits: dict[str, tuple[float, float]] | None = None
   warmup_time_s: float = 0.4
   # {joint regex: rad} added to the reset pose for the starting target, e.g.
   # to grip what the reset put in the hand instead of just touching it.

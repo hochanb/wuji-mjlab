@@ -65,6 +65,15 @@ GOAL_RANGE = emdp.ObjectPoseGoalCommandCfg.GoalRangeCfg(
   x=_XY[0], y=_XY[1], z=(0.40, 0.70)
 )
 SPAWN_BOTTOM_Z = (0.23, 0.25)  # the object's lowest point; falls onto the table
+# The palm's box (base frame): the table's footprint 10 cm in from each edge,
+# 0.25-0.75 m high. Leaving it ends the episode.
+WRIST_CAGE = (
+  *(
+    (c - h + 0.10, c + h - 0.10)
+    for c, h in zip(UR5E_TABLE_POS[:2], UR5E_TABLE_SIZE[:2], strict=True)
+  ),
+  (0.25, 0.75),
+)
 # Goal grasp per object (grasp-stage sets: palm-frame object pose, fingertip
 # targets, joint goals; the env body frame at the parts' COM).
 _OBJECTS_DIR = (
@@ -148,6 +157,10 @@ HAND_TABLE_MAX_FORCE = 30.0  # N
 # even before the palm (and, for the press, the object pose and the grasp)
 # are in place.
 GATE_FLOOR = 0.2
+# Pose rewards (palm relative to the object, the object's goal pose): the
+# mean of the linear tolerance and exp(-error / sigma).
+POS_SIGMA = 0.02  # m
+ORI_SIGMA = 0.2  # rad
 # Staged reward weights: every positive term 10, the press 20.
 REWARD_WEIGHTS = {
   "wrist_position": 10.0,
@@ -169,7 +182,14 @@ REWARD_WEIGHTS = {
   "arm_object": -1.0,
   "hand_self": -0.5,
   "pickup_success": 50.0,  # task="pickup": once, on success
+  "finger_hyperextension": -5.0,  # per rad below FINGER_FLEX_MIN, summed
 }
+# Finger hyperextension: the flexion joints (fingers 2-5: MCP, PIP, DIP;
+# the thumb's joints 3-4) may bend back to -1.05 rad in the model; their
+# targets stop at FINGER_FLEX_MIN and angles past it are charged. The goal
+# grasps bend back at most -0.36 rad (the spray's thumb joint 3).
+FINGER_FLEX_JOINTS = r".*_finger[2-5]_joint[134]|.*_finger1_joint[34]"
+FINGER_FLEX_MIN = -0.4
 # task="pickup": success once grasped and held this many more steps (1 s);
 # the goal terms and observations it leaves out.
 PICKUP_HOLD_STEPS = 50
@@ -257,6 +277,7 @@ def build_e2e_ur5e_env_cfg(
       actuator_names=(r".*_finger\d_joint\d",),
       delta_scale=FINGER_DELTA,
       squeeze=_WARMUP_SQUEEZE,
+      target_limits={FINGER_FLEX_JOINTS: (FINGER_FLEX_MIN, float("inf"))},
     ),
   }
 
@@ -272,6 +293,7 @@ def build_e2e_ur5e_env_cfg(
       twist_deg=60.0,
       cone_yaw_deg=180.0,
       start_grasped=start == "held",
+      wrist_cage=WRIST_CAGE,
     )
   }
 
@@ -301,7 +323,13 @@ def build_e2e_ur5e_env_cfg(
       func=emdp.reset_pregrasp,
       mode="reset",
       params={
-        "table_params": {"arm_joints": ARM_JOINTS, **PREGRASP},
+        # Pre-grasp palms 1 cm inside the cage (an arm settling at the edge
+        # would leave it at once).
+        "table_params": {
+          "arm_joints": ARM_JOINTS,
+          "palm_box": tuple((lo + 0.01, hi - 0.01) for lo, hi in WRIST_CAGE),
+          **PREGRASP,
+        },
         "corners": emdp.object_corners(object_name),
         "table_top": TABLE_TOP,
       },
@@ -313,11 +341,16 @@ def build_e2e_ur5e_env_cfg(
   # base-frame goal pose -> press.
   w = REWARD_WEIGHTS
   rewards = {
+    # Pose terms: linear + exp (POS_SIGMA / ORI_SIGMA), sharper near the goal.
     "wrist_position": RewardTermCfg(
-      func=emdp.wrist_position, weight=w["wrist_position"], params=goal
+      func=emdp.wrist_position,
+      weight=w["wrist_position"],
+      params={**goal, "sigma": POS_SIGMA},
     ),
     "wrist_orientation": RewardTermCfg(
-      func=emdp.wrist_orientation, weight=w["wrist_orientation"], params=goal
+      func=emdp.wrist_orientation,
+      weight=w["wrist_orientation"],
+      params={**goal, "sigma": ORI_SIGMA},
     ),
     "grasp_tip": RewardTermCfg(
       func=emdp.grasp_tip,
@@ -336,12 +369,22 @@ def build_e2e_ur5e_env_cfg(
     "object_position": RewardTermCfg(
       func=emdp.object_goal_position,
       weight=w["object_position"],
-      params={**goal, "wrist_gated": True, "wrist_gate_floor": GATE_FLOOR},
+      params={
+        **goal,
+        "wrist_gated": True,
+        "wrist_gate_floor": GATE_FLOOR,
+        "sigma": POS_SIGMA,
+      },
     ),
     "object_orientation": RewardTermCfg(
       func=emdp.object_goal_orientation,
       weight=w["object_orientation"],
-      params={**goal, "wrist_gated": True, "wrist_gate_floor": GATE_FLOOR},
+      params={
+        **goal,
+        "wrist_gated": True,
+        "wrist_gate_floor": GATE_FLOOR,
+        "sigma": ORI_SIGMA,
+      },
     ),
     "press": RewardTermCfg(
       func=emdp.press,
@@ -391,6 +434,11 @@ def build_e2e_ur5e_env_cfg(
       func=emdp.table_contact,
       weight=w["hand_self"],
       params={"sensor_name": "hand_self"},
+    ),
+    "finger_hyperextension": RewardTermCfg(
+      func=emdp.joint_below,
+      weight=w["finger_hyperextension"],
+      params={"joint_names": FINGER_FLEX_JOINTS, "limit": FINGER_FLEX_MIN},
     ),
     "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.01),
   }
@@ -456,6 +504,7 @@ def build_e2e_ur5e_env_cfg(
       func=emdp.object_below,
       params={"height": DROP_HEIGHT if start == "held" else TABLE_TOP - 0.05},
     ),
+    "wrist_out_of_cage": TerminationTermCfg(func=emdp.wrist_out_of_cage, params=goal),
     "arm_table": TerminationTermCfg(
       func=emdp.table_touched,
       params={"sensor_name": "arm_table"},

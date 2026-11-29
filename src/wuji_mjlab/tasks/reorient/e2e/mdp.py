@@ -448,6 +448,41 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
     )
     self.metrics["grasped"] = self.pickup.grasped.float()
 
+  def create_gui(self, name, server, get_env_idx, on_change=None, request_action=None):
+    super().create_gui(name, server, get_env_idx, on_change, request_action)
+    cage = self.cfg.wrist_cage
+    if cage is None:
+      return
+    lo = np.array([c[0] for c in cage])
+    hi = np.array([c[1] for c in cage])
+    # Base frame = the tracked robot root, which the viewer centres on.
+    box = server.scene.add_box(
+      "/e2e/wrist_cage",
+      color=(255, 215, 0),
+      dimensions=tuple(hi - lo),
+      position=tuple((hi + lo) / 2),
+      opacity=0.2,
+      side="double",
+      cast_shadow=False,
+      receive_shadow=False,
+    )
+    with server.gui.add_folder("Wrist cage"):
+      show = server.gui.add_checkbox(
+        "Show wrist cage",
+        initial_value=True,
+        hint="The box the palm must stay in (the episode ends outside it).",
+      )
+
+    @show.on_update
+    def _(_) -> None:
+      box.visible = show.value
+
+  def palm_pos_b(self) -> torch.Tensor:
+    """[N, 3] the palm position in the base frame."""
+    base_pos, base_quat = _base_pose(self._env)
+    pos, _ = self.palm_pose_w()
+    return quat_apply_inverse(base_quat, pos - base_pos)
+
   def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
     super()._debug_vis_impl(visualizer)
     # The palm target (6 cm axes) and the object's own frame (12 cm, thin, like
@@ -478,6 +513,10 @@ class E2EGoalCommandCfg(ObjectPoseGoalCommandCfg):
   # The episode starts with the object held (the goal terms count at once)
   # or on the table (they wait for the pick-up's grasped latch).
   start_grasped: bool = True
+  # The box the palm (wrist end effector) must stay in, base frame
+  # ((x lo, x hi), (y lo, y hi), (z lo, z hi)) [m]; None: no cage. Leaving it
+  # ends the episode (wrist_out_of_cage); the viewer draws it (yellow).
+  wrist_cage: tuple[tuple[float, float], ...] | None = None
 
   def build(self, env: ManagerBasedRlEnv) -> E2EGoalCommand:
     return E2EGoalCommand(self, env)
@@ -511,23 +550,45 @@ _WRIST_POS_GATE = (0.02, 0.05)  # m
 _WRIST_ORI_GATE = (0.2, 0.3)  # rad
 
 
-def wrist_position(
-  env, command_name: str = "object_goal", bound: float = 0.02, margin: float = 0.5
+def _linear_exp(
+  err: torch.Tensor, bound: float, margin: float, sigma: float | None
 ) -> torch.Tensor:
-  """Stage 1: the palm towards its grasp pose (linear tolerance)."""
+  """The linear tolerance (1 within ``bound``, 0 at ``bound + margin``), or
+  with ``sigma`` its mean with exp(-err / sigma): the linear part pulls from
+  afar, the exponential sharpens it near the goal (both 1 at zero error)."""
+  lin = tolerance_linear(err, bounds=(0.0, bound), margin=margin)
+  if sigma is None:
+    return lin
+  return 0.5 * lin + 0.5 * torch.exp(-err / sigma)
+
+
+def wrist_position(
+  env,
+  command_name: str = "object_goal",
+  bound: float = 0.02,
+  margin: float = 0.5,
+  sigma: float | None = None,
+) -> torch.Tensor:
+  """Stage 1: the palm towards its grasp pose (linear tolerance, or linear +
+  exp with ``sigma``)."""
   cmd = _cmd(env, command_name)
   wp, _ = cmd.wrist_errors()
-  return cmd.grasped_gate() * tolerance_linear(wp, bounds=(0.0, bound), margin=margin)
+  return cmd.grasped_gate() * _linear_exp(wp, bound, margin, sigma)
 
 
 def wrist_orientation(
-  env, command_name: str = "object_goal", bound: float = 0.2, margin: float = math.pi
+  env,
+  command_name: str = "object_goal",
+  bound: float = 0.2,
+  margin: float = math.pi,
+  sigma: float | None = None,
 ) -> torch.Tensor:
-  """Stage 2: the palm orientation, gated by the palm position."""
+  """Stage 2: the palm orientation (linear, or linear + exp with ``sigma``),
+  gated by the palm position."""
   cmd = _cmd(env, command_name)
   pos_gate, _ = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
   _, wo = cmd.wrist_errors()
-  r = pos_gate * tolerance_linear(wo, bounds=(0.0, bound), margin=margin)
+  r = pos_gate * _linear_exp(wo, bound, margin, sigma)
   return cmd.grasped_gate() * r
 
 
@@ -596,12 +657,13 @@ def object_goal_position(
   gated: bool = False,
   wrist_gated: bool = False,
   wrist_gate_floor: float = 0.0,
+  sigma: float | None = None,
 ) -> torch.Tensor:
   """The object at its base-frame goal position; ``gated``: only as far as
   the grasp holds (wrist pose x fingertips); ``wrist_gated``: only as far as
   the palm sits at the goal grasp's pose relative to the object."""
   cmd = _cmd(env, command_name)
-  r = tolerance_linear(cmd.metrics["pos_error"], bounds=(0.0, bound), margin=margin)
+  r = _linear_exp(cmd.metrics["pos_error"], bound, margin, sigma)
   r = r * cmd.grasped_gate()
   if wrist_gated:
     r = r * (wrist_gate_floor + (1.0 - wrist_gate_floor) * _wrist_gate_product(cmd))
@@ -616,11 +678,12 @@ def object_goal_orientation(
   gated: bool = False,
   wrist_gated: bool = False,
   wrist_gate_floor: float = 0.0,
+  sigma: float | None = None,
 ) -> torch.Tensor:
   """The object at its base-frame goal orientation (``gated``,
   ``wrist_gated`` as above)."""
   cmd = _cmd(env, command_name)
-  r = tolerance_linear(cmd.metrics["ori_error"], bounds=(0.0, bound), margin=margin)
+  r = _linear_exp(cmd.metrics["ori_error"], bound, margin, sigma)
   r = r * cmd.grasped_gate()
   if wrist_gated:
     r = r * (wrist_gate_floor + (1.0 - wrist_gate_floor) * _wrist_gate_product(cmd))
@@ -822,6 +885,7 @@ def pregrasp_table(
   count: int = 2048,
   seed: int = 0,
   clearance: float = 0.01,
+  palm_box: tuple[tuple[float, float], ...] | None = None,
   palm_body: str = "right_palm_link",
   robot_cfg: SceneEntityCfg = _ROBOT,
   object_cfg: SceneEntityCfg = _OBJECT,
@@ -832,8 +896,9 @@ def pregrasp_table(
   palm (its normal, +y) facing it within ``cone_deg`` of straight down, any
   turn about that direction, ``distance`` [m] between the target and the
   palm's grasp centre (PALM_GRASP_POINT) along the normal. Rows that miss the pose (>5 mm, >0.05 rad), touch the table, add
-  contacts or bring a robot collision geom over the table (its bounding box)
-  within ``clearance`` [m] of its top are dropped. Returns ``arm_q`` [K, 6] and ``target`` [K, 3]
+  contacts, bring a robot collision geom over the table (its bounding box)
+  within ``clearance`` [m] of its top, or put the palm outside ``palm_box``
+  (base frame) are dropped. Returns ``arm_q`` [K, 6] and ``target`` [K, 3]
   (base frame)."""
   key = (
     "e2e_pregrasp",
@@ -846,6 +911,7 @@ def pregrasp_table(
     count,
     seed,
     clearance,
+    palm_box,
   )
   cache = env.__dict__.setdefault("_e2e_cache", {})
   if key in cache:
@@ -936,6 +1002,10 @@ def pregrasp_table(
     )
     low = corners[over, :, 2].min() if over.any() else np.inf
     if touches_table or d.ncon > base_contacts or low < table_top + clearance:
+      continue
+    if palm_box is not None and any(
+      not lo_ <= v <= hi_ for v, (lo_, hi_) in zip(d.xpos[palm], palm_box, strict=True)
+    ):
       continue
     rows_q.append(d.qpos[qadr].copy())
     rows_t.append(target)
@@ -1280,3 +1350,24 @@ def pickup_success(
   dropped_after_grasp) for ``hold_steps`` more steps (pick-up-only task)."""
   pu = _pickup(env, command_name)
   return pu.grasped & (pu.since_grasp >= hold_steps)
+
+
+def wrist_out_of_cage(env, command_name: str = "object_goal") -> torch.Tensor:
+  """The palm left the command's wrist cage (base frame box)."""
+  cmd = _cmd(env, command_name)
+  cage = torch.tensor(cmd.cfg.wrist_cage, device=env.device)  # [3, 2]
+  p = cmd.palm_pos_b()
+  return ((p < cage[:, 0]) | (p > cage[:, 1])).any(-1)
+
+
+def joint_below(
+  env, joint_names: str, limit: float, robot_cfg: SceneEntityCfg = _ROBOT
+) -> torch.Tensor:
+  """Summed amount [rad] the joints matching ``joint_names`` sit below
+  ``limit`` (a penalty, e.g. on finger hyperextension)."""
+  robot: Entity = env.scene[robot_cfg.name]
+  ids = env.__dict__.setdefault("_e2e_joint_ids", {})
+  if joint_names not in ids:
+    ids[joint_names] = robot.find_joints(joint_names)[0]
+  q = robot.data.joint_pos[:, ids[joint_names]]
+  return (limit - q).clamp_min(0.0).sum(-1)
