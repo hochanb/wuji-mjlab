@@ -233,7 +233,11 @@ class ObjectPoseGoalCommand(CommandTerm):
       rot = np.empty(9)
       mujoco.mju_quat2Mat(rot, quat_w[i].astype(np.float64))
       visualizer.add_frame(
-        pos_w[i], rot.reshape(3, 3), scale=0.08, label=f"goal_frame_{i}"
+        pos_w[i],
+        rot.reshape(3, 3),
+        scale=0.12,
+        axis_radius=0.004,
+        label=f"goal_frame_{i}",
       )
 
 
@@ -446,7 +450,8 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
 
   def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
     super()._debug_vis_impl(visualizer)
-    # The palm target (6 cm axes) and the object's own frame (12 cm, thin).
+    # The palm target (6 cm axes) and the object's own frame (12 cm, thin, like
+    # the goal's).
     pos, quat = self.palm_target_w()
     pos, quat = pos.cpu().numpy(), quat.cpu().numpy()
     opos = self.object.data.root_link_pos_w.cpu().numpy()
