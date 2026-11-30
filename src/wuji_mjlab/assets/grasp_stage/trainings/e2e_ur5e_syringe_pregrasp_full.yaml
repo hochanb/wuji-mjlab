@@ -1,0 +1,15 @@
+# E2E on the UR5e, end to end (syringe_pd): the object on the table, the hand placed
+# near it by IK (pre-grasp start); pick it up, then the goal grasp goal_press,
+# the base-frame goal pose and the press: the thumb pushes the plunger in
+# (train_stages.py --task e2e_ur5e_pregrasp; the initial grasp set below is
+# unused). One stage.
+version: 1
+hand: wuji_hand2_right
+encoding: {name: none, dim: 0}
+object_root: ../objects
+stages:
+  - name: full
+    objects: [syringe_pd]
+    init_grasps: {syringe_pd: [grasps/goal_press]}
+    goal_grasps: {syringe_pd: [grasps/goal_press]}
+    advance: {after_iterations: 20000}

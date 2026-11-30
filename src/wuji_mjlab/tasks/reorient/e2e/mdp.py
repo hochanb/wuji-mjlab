@@ -483,20 +483,56 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
     pos, _ = self.palm_pose_w()
     return quat_apply_inverse(base_quat, pos - base_pos)
 
+  def _grasp_ghost(self) -> mujoco.MjModel:
+    """A copy of the scene model showing only the hand's and the object's
+    visual geoms (light blue): the goal grasp relative to the wrist."""
+    if getattr(self, "_grasp_ghost_model", None) is None:
+      import copy
+
+      from wuji_mjlab.assets.robots.ur5e.ur5e_hand2 import HAND_PREFIX
+
+      m = copy.deepcopy(self._env.sim.mj_model)
+      robot_geoms = set(self.robot.indexing.geom_ids.cpu().tolist())
+      object_geoms = set(self.object.indexing.geom_ids.cpu().tolist())
+      for g in range(m.ngeom):
+        visual = not (m.geom_contype[g] or m.geom_conaffinity[g])
+        hand = g in robot_geoms and HAND_PREFIX in m.body(m.geom_bodyid[g]).name
+        if visual and (hand or g in object_geoms):
+          m.geom_rgba[g] = (0.55, 0.75, 1.0, 0.3)
+        else:
+          m.geom_rgba[g, 3] = 0.0
+      self._grasp_ghost_model = m
+    return self._grasp_ghost_model
+
   def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
     super()._debug_vis_impl(visualizer)
-    # The palm target (6 cm axes) and the object's own frame (12 cm, thin, like
-    # the goal's).
-    pos, quat = self.palm_target_w()
-    pos, quat = pos.cpu().numpy(), quat.cpu().numpy()
+    # The goal grasp on the wrist as it is now (light blue ghost): the
+    # fingers in the goal grasp's joints and the object at the grasp's pose
+    # in the palm frame. And the object's own frame (12 cm, thin, like the
+    # goal's).
+    ppos, pquat = self.palm_pose_w()
+    i_g = self.grasp_index
+    qpos = self._env.sim.data.qpos.clone()
+    qpos[:, self.robot.indexing.joint_q_adr[self.finger_joint_ids]] = self.joint_goal
+    free = self.object.indexing.free_joint_q_adr
+    qpos[:, free[0:3]] = ppos + quat_apply(pquat, self._g_obj_pos[i_g])
+    qpos[:, free[3:7]] = quat_mul(pquat, self._g_obj_quat[i_g])
+    qpos = qpos.cpu().numpy()
+    mpos = self._env.sim.data.mocap_pos.cpu().numpy()
+    mquat = self._env.sim.data.mocap_quat.cpu().numpy()
+    ghost = self._grasp_ghost()
     opos = self.object.data.root_link_pos_w.cpu().numpy()
     oquat = self.object.data.root_link_quat_w.cpu().numpy()
     for i in visualizer.get_env_indices(self.num_envs):
-      rot = np.empty(9)
-      mujoco.mju_quat2Mat(rot, quat[i].astype(np.float64))
-      visualizer.add_frame(
-        pos[i], rot.reshape(3, 3), scale=0.06, label=f"wrist_target_{i}"
+      visualizer.add_ghost_mesh(
+        qpos[i],
+        ghost,
+        mocap_pos=mpos[i],
+        mocap_quat=mquat[i],
+        alpha=0.3,
+        label=f"grasp_target_{i}",
       )
+      rot = np.empty(9)
       mujoco.mju_quat2Mat(rot, oquat[i].astype(np.float64))
       visualizer.add_frame(
         opos[i], rot.reshape(3, 3), scale=0.12, axis_radius=0.004, label=f"object_{i}"

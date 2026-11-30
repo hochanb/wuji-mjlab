@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Wuji Technology Co., Ltd.
 """E2E env on the UR5e: the Wuji Hand 2 on a UR5e arm over a table, holding
-an articulated object (``stapler_pd`` or ``spray_pd``) at the arm's home pose
-in a grasp drawn from INIT_GRASPS (Dexonomy sets), with a goal grasp
+an articulated object (``stapler_pd``, ``spray_pd``, ``cutter_pd``,
+``tong_pd`` or ``syringe_pd``) at the arm's home pose in a grasp drawn from INIT_GRASPS
+(Dexonomy sets), with a goal grasp
 (GOAL_GRASPS) and a goal pose for the object in the robot's base frame
 (``e2e.mdp.E2EGoalCommand``). Picking the object up off the table is left
 for later (``e2e.mdp.reset_object_on_table`` keeps the table spawns).
@@ -53,7 +54,7 @@ from wuji_mjlab.tasks.reorient.mdp.actions import JointPositionDeltaActionCfg
 
 TASK = "WujiHand2_E2E_UR5e_50Hz"
 EXPERIMENT_NAME = "wuji_e2e_ur5e_hand2"
-OBJECTS = ("stapler_pd", "spray_pd")
+OBJECTS = ("stapler_pd", "spray_pd", "cutter_pd", "tong_pd", "syringe_pd")
 
 TABLE_TOP = UR5E_TABLE_POS[2] + UR5E_TABLE_SIZE[2]  # 0.20 m
 # The middle half of the table (each side half the table's), base frame.
@@ -83,6 +84,10 @@ _OBJECTS_DIR = (
 INIT_GRASPS = {
   "stapler_pd": _OBJECTS_DIR / "stapler" / "grasps" / "stapler_dex_3k" / "all",
   "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "spray_pd_dex_3k_trig" / "all",
+  "cutter_pd": _OBJECTS_DIR / "cutter_pd" / "grasps" / "cutter_pd_dex_3k" / "all",
+  # No Dexonomy sets yet: their goal grasps.
+  "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze",
+  "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press",
 }
 # Pre-grasp starts (start="pregrasp"): the object on the table over the goal
 # range's x, y; the palm facing it within 45 deg of straight down, its grasp
@@ -126,6 +131,9 @@ ARM_JOINTS = (
 GOAL_GRASPS = {
   "stapler_pd": _OBJECTS_DIR / "stapler_pd" / "grasps" / "goal_regrasp",
   "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "goal_trigger",
+  "cutter_pd": _OBJECTS_DIR / "cutter_pd" / "grasps" / "goal_slider",
+  "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze",
+  "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press",
 }
 # Table contacts: the arm links may not touch it (penalty, episode ends);
 # the hand may rest on it up to HAND_TABLE_FREE_FORCE, is charged per newton
