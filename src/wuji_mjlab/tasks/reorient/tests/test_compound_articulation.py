@@ -174,3 +174,18 @@ def test_tong_squeezes_shut_and_springs_open():
   assert abs(angle(0.0)) < 0.001
   assert 0.01 < angle(1.0) < joint.range[1] / 2
   assert abs(angle(3.0) - joint.range[1]) < 0.002
+
+
+def test_syringe_plunger_pushes_in_and_springs_back():
+  name, joint, body = "syringe_pd", "cube_plunger_joint", "cube_plunger"
+  (spec,) = ARTICULATIONS[name]
+  model = compound_spec(name).compile()
+  assert [model.body(i).name for i in range(1, model.nbody)] == ["cube", "cube_plunger"]
+  rigid = compound_spec("syringe").compile()
+  np.testing.assert_allclose(sum(model.body_mass), sum(rigid.body_mass))
+  _, rest = _hold_and_push(name, joint, body, (0.0, 0.0, 0.0))
+  _, half = _hold_and_push(name, joint, body, (2.0, 0.0, 0.0))
+  _, pushed = _hold_and_push(name, joint, body, (10.0, 0.0, 0.0))
+  assert abs(rest) < 0.0005
+  assert spec.range[0] + 0.005 < half < -0.005
+  assert abs(pushed - spec.range[0]) < 0.0005

@@ -462,6 +462,41 @@ def tong_parts(open_deg: float = TONG_OPEN_DEG) -> list[Part]:
   ]
 
 
+# Syringe (long axis x, the nozzle (needle hub) end +x, the flange across z):
+# a 1.6 cm x 8 cm barrel with a finger flange at its back and a needle hub at
+# its front, and a plunger (rod and thumb rest) standing 4 cm out of the back;
+# the plunger on a sprung slide into the barrel (towards +x), SYRINGE_TRAVEL
+# up to 5 mm short of the flange (ARTICULATIONS). Plastic throughout (solid
+# barrel: ~21 g).
+SYRINGE_BARREL = (0.008, 0.04)  # radius, half length
+SYRINGE_FLANGE_HALF = (0.0015, 0.006, 0.018)
+SYRINGE_ROD = (0.0035, 0.035)
+SYRINGE_THUMB_REST = (0.009, 0.0015)
+SYRINGE_TRAVEL = 0.035
+PLASTIC_DENSITY = 1000.0
+
+
+def syringe_parts() -> list[Part]:
+  """Syringe: barrel, flange and hub (the body), plunger rod and thumb rest
+  (on the slide), plunger out."""
+  clear = (0.82, 0.88, 0.94, 1.0)
+  white = (0.95, 0.95, 0.95, 1.0)
+  blue = (0.35, 0.55, 0.9, 1.0)
+  br, bh = SYRINGE_BARREL
+  fx = SYRINGE_FLANGE_HALF[0]
+  rod_r, rod_h = SYRINGE_ROD
+  tr, th = SYRINGE_THUMB_REST
+  rest = bh + 2 * fx + 0.04  # the thumb rest's inner face, 4 cm behind the flange
+  d, along_x = PLASTIC_DENSITY, _CYL_ALONG_X
+  return [
+    Part("cylinder", (br, bh), (0.0, 0.0, 0.0), clear, along_x, d),
+    Part("box", SYRINGE_FLANGE_HALF, (-bh - fx, 0.0, 0.0), clear, density=d),
+    Part("cylinder", (0.003, 0.006), (bh + 0.006, 0.0, 0.0), white, along_x, d),
+    Part("cylinder", (rod_r, rod_h), (-rest + rod_h, 0.0, 0.0), blue, along_x, d),
+    Part("cylinder", (tr, th), (-rest - th, 0.0, 0.0), blue, along_x, d),
+  ]
+
+
 COMPOUND_OBJECTS = {
   "stapler": stapler_parts,
   "cube": cube_parts,
@@ -483,6 +518,9 @@ COMPOUND_OBJECTS = {
   "tong": tong_parts,
   # The upper arm on a spring hinge, sprung open (ARTICULATIONS).
   "tong_pd": tong_parts,
+  "syringe": syringe_parts,
+  # The plunger on a sprung slide into the barrel (ARTICULATIONS).
+  "syringe_pd": syringe_parts,
 }
 
 
@@ -617,6 +655,23 @@ ARTICULATIONS: dict[str, tuple[PartJoint, ...]] = {
       stiffness=500.0,
       damping=2.0,
       springref=0.002,
+    ),
+  ),
+  # Syringe plunger: SYRINGE_TRAVEL into the barrel; the spring preloaded
+  # against the top stop (springref 5 mm above it: ~0.5 N at rest, ~4 N
+  # pushed all the way), damped at 2 N s/m. The thumb pushes it, index and
+  # middle against the flange.
+  "syringe_pd": (
+    PartJoint(
+      name="plunger",
+      parts=(3, 4),
+      kind="slide",
+      axis=(-1.0, 0.0, 0.0),  # pushed in: towards the nozzle (+x)
+      range=(-SYRINGE_TRAVEL, 0.0),
+      stiffness=100.0,
+      damping=2.0,
+      springref=0.005,
+      press_finger=0,
     ),
   ),
   "remocon_pd": _remocon_keys(),

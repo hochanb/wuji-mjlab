@@ -1,0 +1,22 @@
+# Goal: the syringe_pd goal grasp, posed by hand in a pose editor (joint
+# rings, the object on a gizmo) with the plunger half in (19 mm): the thumb
+# pad on the plunger's thumb rest (the press finger), the other fingers
+# around the barrel and the rest. In the env body frame (parts' COM at rest);
+# tip targets at rest (those on the plunger ride on it).
+version: 1
+hand: wuji_hand2_right
+units: {length: m, angle: rad}
+frames: {object_pose: wrist, tip: object}
+grasps:
+  - id: 0
+    object_pose:
+      pos: [0.00987, 0.02711, -0.13063]
+      quat_wxyz: [0.64056, -0.17716, 0.7258, -0.17753]
+      weights: {pos: 1, rot: 1}
+    tip:
+      points: [[-0.07505, -0.00209, 0.00316], [-0.07205, 0.00813, 0.00378], [-0.03205, 0.006, -0.018], [-0.07505, -0.00636, -0.00636], [-0.07505, -0.00636, -0.00636]]
+      normals: [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -0.6344, -0.773], [0.0, -0.6344, -0.773]]
+      weights: [1, 0.1, 0.1, 0.1, 0.1]
+    joint:
+      q: [0.546, -0.5088, 0.8741, 0.8984, 0.5836, -0.0424, 0.8538, 1.1563, 0.7641, 0.1045, 0.7972, 0.8583, 1.342, -0.0333, 1.6486, 1.2017, 1.4382, 0.0358, 1.708, 1.1881]
+      weights: [1, 1, 1, 1, 1]
