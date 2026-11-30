@@ -23,6 +23,7 @@ from mjlab.envs.mdp.events import resolve_env_ids
 from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import (
+  axis_angle_from_quat,
   matrix_from_quat,
   quat_apply,
   quat_apply_inverse,
@@ -267,6 +268,18 @@ def object_pose_b(
   """[N, 7] the object's pose in the base frame (position, wxyz quaternion)."""
   pos, quat = env.command_manager.get_term(command_name).object_pose_b()
   return torch.cat((pos, quat), -1)
+
+
+def object_goal_error(
+  env: ManagerBasedRlEnv, command_name: str = "object_goal"
+) -> torch.Tensor:
+  """[N, 6] what is left to the object's goal pose, base frame: the goal
+  position minus the object's, and the rotation from the object's
+  orientation to the goal's as an axis-angle vector."""
+  cmd = env.command_manager.get_term(command_name)
+  pos, quat = cmd.object_pose_b()
+  rot = axis_angle_from_quat(quat_mul(cmd.goal_quat_b, quat_inv(quat)))
+  return torch.cat((cmd.goal_pos_b - pos, rot), -1)
 
 
 def object_goal_distance(
@@ -587,15 +600,22 @@ _WRIST_ORI_GATE = (0.2, 0.3)  # rad
 
 
 def _linear_exp(
-  err: torch.Tensor, bound: float, margin: float, sigma: float | None
+  err: torch.Tensor,
+  bound: float,
+  margin: float,
+  sigma: float | tuple[float, ...] | None,
 ) -> torch.Tensor:
   """The linear tolerance (1 within ``bound``, 0 at ``bound + margin``), or
   with ``sigma`` its mean with exp(-err / sigma): the linear part pulls from
-  afar, the exponential sharpens it near the goal (both 1 at zero error)."""
+  afar, the exponential sharpens it near the goal (both 1 at zero error).
+  Several sigmas: the mean of their exponentials (a wide one pulls hard from
+  further out, a narrow one sharpens the end)."""
   lin = tolerance_linear(err, bounds=(0.0, bound), margin=margin)
   if sigma is None:
     return lin
-  return 0.5 * lin + 0.5 * torch.exp(-err / sigma)
+  sigmas = (sigma,) if isinstance(sigma, float | int) else tuple(sigma)
+  exp = sum(torch.exp(-err / s) for s in sigmas) / len(sigmas)
+  return 0.5 * lin + 0.5 * exp
 
 
 def wrist_position(
@@ -737,12 +757,19 @@ def press(
   ori_bound: float = 0.3,
   tip_bound: float = 0.01,
   gate_floor: float = 0.0,
+  neutral: float | None = None,
 ) -> torch.Tensor:
   """Stage 4: how far the articulation is pressed (0..1), as far as the
   object is at its base-frame goal pose (within ``pos_bound`` [m] /
   ``ori_bound`` [rad], smooth past them), the palm at the goal grasp's pose
   relative to it, the fingertips on their targets and ``finger``'s tip on its
-  (moving) target (within ``tip_bound``); ``gate_floor`` always paid."""
+  (moving) target (within ``tip_bound``); ``gate_floor`` always paid.
+
+  With ``neutral`` the gate is signed instead (no floor): pressing pays
+  (gate - neutral) / (1 - neutral) above it, up to 1 at a full gate, and
+  costs (gate - neutral) / neutral below it, down to -1 at a zero gate
+  (``neutral`` 0.5: the gate mapped linearly onto -1..1). Only once
+  grasped, as the positive side."""
   from wuji_mjlab.tasks.reorient.grasp_stage.mdp import _object_joints
 
   cmd = _cmd(env, command_name)
@@ -754,7 +781,12 @@ def press(
   ) * tolerance(cmd.metrics["ori_error"], bounds=(0.0, ori_bound), margin=ori_bound)
   finger_on = tolerance(tip, bounds=(0.0, tip_bound), margin=tip_bound)
   gate = pose * _wrist_gate_product(cmd) * _tip_score(cmd) * finger_on
-  gate = gate_floor + (1.0 - gate_floor) * gate
+  if neutral is None:
+    gate = gate_floor + (1.0 - gate_floor) * gate
+  else:
+    gate = torch.where(
+      gate >= neutral, (gate - neutral) / (1.0 - neutral), (gate - neutral) / neutral
+    )
   return gate * depth * cmd.grasped_gate()
 
 

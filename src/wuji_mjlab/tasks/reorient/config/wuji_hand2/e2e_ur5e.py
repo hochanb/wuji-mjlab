@@ -161,14 +161,22 @@ def _full(bodies: tuple[str, ...]) -> tuple[str, ...]:
 
 HAND_TABLE_FREE_FORCE = 5.0  # N
 HAND_TABLE_MAX_FORCE = 30.0  # N
-# The floor of the gates on the object pose, finger and press terms: paid
-# even before the palm (and, for the press, the object pose and the grasp)
-# are in place.
+# The floor of the gates on the object pose and finger terms: paid even
+# before the palm is in place.
 GATE_FLOOR = 0.2
+# The press gate, signed: pressing pays where the gate (pose, wrist, tips,
+# press finger) is above PRESS_NEUTRAL and costs below it (-1..1 at 0.5).
+PRESS_NEUTRAL = 0.5
 # Pose rewards (palm relative to the object, the object's goal pose): the
 # mean of the linear tolerance and exp(-error / sigma).
 POS_SIGMA = 0.02  # m
 ORI_SIGMA = 0.2  # rad
+# The object's base-frame goal pose: two exponentials, the narrow one above
+# and one 3x wider, so the pull is strong from further out (the palm-relative
+# pose is already tight; the object's world pose stalled at ~0.7 rad, where
+# exp(-err / 0.2) is ~0).
+OBJECT_POS_SIGMA = (POS_SIGMA, 3 * POS_SIGMA)
+OBJECT_ORI_SIGMA = (ORI_SIGMA, 3 * ORI_SIGMA)
 # Staged reward weights: every positive term 10, the press 20.
 REWARD_WEIGHTS = {
   "wrist_position": 10.0,
@@ -210,7 +218,13 @@ GOAL_REWARDS = (
   "object_orientation",
   "press",
 )
-GOAL_OBSERVATIONS = ("goal_pose", "wrist_target", "tip_error", "joint_goal")
+GOAL_OBSERVATIONS = (
+  "goal_pose",
+  "goal_error",
+  "wrist_target",
+  "tip_error",
+  "joint_goal",
+)
 
 
 def build_e2e_ur5e_env_cfg(
@@ -256,6 +270,8 @@ def build_e2e_ur5e_env_cfg(
     "goal_pose": ObservationTermCfg(
       func=mdp.generated_commands, params={"command_name": "object_goal"}
     ),
+    # What is left to the goal pose (base frame: position, axis-angle).
+    "goal_error": ObservationTermCfg(func=emdp.object_goal_error, params=goal),
     "wrist_target": ObservationTermCfg(func=emdp.wrist_target, params=goal),
     "tip_error": ObservationTermCfg(func=emdp.tip_error, params=goal),
     "joint_goal": ObservationTermCfg(func=emdp.joint_goal, params=goal),
@@ -381,7 +397,7 @@ def build_e2e_ur5e_env_cfg(
         **goal,
         "wrist_gated": True,
         "wrist_gate_floor": GATE_FLOOR,
-        "sigma": POS_SIGMA,
+        "sigma": OBJECT_POS_SIGMA,
       },
     ),
     "object_orientation": RewardTermCfg(
@@ -391,7 +407,7 @@ def build_e2e_ur5e_env_cfg(
         **goal,
         "wrist_gated": True,
         "wrist_gate_floor": GATE_FLOOR,
-        "sigma": ORI_SIGMA,
+        "sigma": OBJECT_ORI_SIGMA,
       },
     ),
     "press": RewardTermCfg(
@@ -401,7 +417,7 @@ def build_e2e_ur5e_env_cfg(
         **goal,
         **articulation,
         "finger": joints[0].press_finger,
-        "gate_floor": GATE_FLOOR,
+        "neutral": PRESS_NEUTRAL,
       },
     ),
     "arm_table": RewardTermCfg(
