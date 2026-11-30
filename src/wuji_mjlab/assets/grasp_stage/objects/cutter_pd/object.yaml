@@ -1,0 +1,3 @@
+name: cutter_pd
+kind: compound
+compound: cutter_pd     # the cutter knife with its slider (blade 5 cm out of the front, dry friction; compound_objects.ARTICULATIONS)
