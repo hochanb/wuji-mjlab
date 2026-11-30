@@ -408,6 +408,60 @@ def cutter_parts() -> list[Part]:
   ]
 
 
+# Tongs (long axis x, hinge at the -x end about y, arms in +-z): two
+# 20 x 1.5 x 0.4 cm aluminium arms joined at a hinge block, with 6 mm silicone
+# pads facing each other at the tips that meet when the tongs are squeezed
+# shut (the arms then parallel, 1.2 cm apart). The upper arm is sprung open
+# by TONG_OPEN_DEG (ARTICULATIONS).
+TONG_OPEN_DEG = 15.0
+TONG_ARM_HALF = (0.1, 0.0075, 0.002)
+TONG_PAD_HALF = (0.012, 0.0075, 0.003)
+TONG_HINGE_R = 0.008
+ALUMINIUM_DENSITY = 2700.0
+SILICONE_DENSITY = 1100.0
+
+
+def tong_parts(open_deg: float = TONG_OPEN_DEG) -> list[Part]:
+  """Tongs: lower arm, hinge cylinder and lower tip pad on the base; upper
+  arm and its tip pad opened by ``open_deg`` about the hinge (tips apart)."""
+  steel = (0.78, 0.8, 0.82, 1.0)
+  gray = (0.45, 0.45, 0.47, 1.0)
+  pad_rgba = (0.12, 0.12, 0.12, 1.0)
+  ax, _, az = TONG_ARM_HALF
+  px, _, pz = TONG_PAD_HALF
+  gap = 4 * pz  # between the arms' inner faces when shut: the two pads
+  upper_z = 2 * az + gap  # upper arm centre (lower arm centre at 0)
+  hinge = np.array([-ax + TONG_HINGE_R, 0.0, upper_z / 2])
+  tip_x = ax - px
+  upper = [
+    Part("box", TONG_ARM_HALF, (0.0, 0.0, upper_z), steel, density=ALUMINIUM_DENSITY),
+    Part(
+      "box",
+      TONG_PAD_HALF,
+      (tip_x, 0.0, upper_z - az - pz),
+      pad_rgba,
+      density=SILICONE_DENSITY,
+    ),
+  ]
+  half = np.radians(-open_deg) / 2  # the tips part: about the hinge's y axis
+  open_quat = (float(np.cos(half)), 0.0, float(np.sin(half)), 0.0)
+  return [
+    Part("box", TONG_ARM_HALF, (0.0, 0.0, 0.0), steel, density=ALUMINIUM_DENSITY),
+    Part(
+      "cylinder",
+      (TONG_HINGE_R, TONG_ARM_HALF[1] + 0.0015),
+      tuple(hinge.tolist()),
+      gray,
+      _CYL_ALONG_Y,
+      density=ALUMINIUM_DENSITY,
+    ),
+    Part(
+      "box", TONG_PAD_HALF, (tip_x, 0.0, az + pz), pad_rgba, density=SILICONE_DENSITY
+    ),
+    *_rotate_about(upper, hinge, open_quat),
+  ]
+
+
 COMPOUND_OBJECTS = {
   "stapler": stapler_parts,
   "cube": cube_parts,
@@ -426,6 +480,9 @@ COMPOUND_OBJECTS = {
   "cutter": cutter_parts,
   # The blade and slider on a friction slide (stays where it is pushed).
   "cutter_pd": cutter_parts,
+  "tong": tong_parts,
+  # The upper arm on a spring hinge, sprung open (ARTICULATIONS).
+  "tong_pd": tong_parts,
 }
 
 
@@ -492,6 +549,30 @@ def _stapler_hinge(open_deg: float) -> PartJoint:
   )
 
 
+def _tong_hinge(open_deg: float) -> PartJoint:
+  """The tongs' upper arm and pad (parts 3, 4) on the hinge (y axis through
+  the hinge cylinder): released open by ``open_deg``, squeezed shut (positive
+  about y moves the tip down) until the pads meet. The spring is preloaded
+  against the open stop (springref 5 deg further open): ~0.8 N at the arm's
+  middle at rest, ~3 N shut. The pads (parent and child bodies) do not
+  collide; the stop is the shut pose."""
+  hinge = np.asarray(tong_parts(open_deg)[1].pos, float)
+  return PartJoint(
+    name="arm",
+    parts=(3, 4),
+    kind="hinge",
+    axis=(0.0, 1.0, 0.0),
+    range=(0.0, float(np.radians(open_deg))),
+    stiffness=0.8,
+    damping=0.01,
+    springref=float(-np.radians(5.0)),
+    armature=0.001,
+    anchor=tuple(hinge.tolist()),
+    rest_end="lower",
+    press_finger=0,  # the thumb on the upper arm
+  )
+
+
 # Remote control keys (the 12 grid keys and the power key): 2 mm of travel
 # (of their 3.75 mm above the case), spring preloaded against the top stop
 # (springref 1 mm above it: ~0.5 N at rest, ~1.5 N at the bottom).
@@ -525,6 +606,7 @@ def _remocon_keys() -> tuple[PartJoint, ...]:
 # rest, ~7 N at the bottom), damped at 2 N s/m.
 ARTICULATIONS: dict[str, tuple[PartJoint, ...]] = {
   "stapler_pd": (_stapler_hinge(STAPLER_OPEN_DEG),),
+  "tong_pd": (_tong_hinge(TONG_OPEN_DEG),),
   "spray_pd": (
     PartJoint(
       name="trigger",
