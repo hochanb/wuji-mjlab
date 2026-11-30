@@ -1,0 +1,3 @@
+name: syringe_pd
+kind: compound
+compound: syringe_pd    # the syringe, its plunger on a sprung slide into the barrel (compound_objects.ARTICULATIONS)
