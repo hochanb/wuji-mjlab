@@ -1,0 +1,3 @@
+name: tong_pd
+kind: compound
+compound: tong_pd       # the tongs, the upper arm on a spring hinge, sprung open (compound_objects.ARTICULATIONS)

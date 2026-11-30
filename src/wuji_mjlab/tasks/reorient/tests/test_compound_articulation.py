@@ -146,3 +146,31 @@ def test_flashlight_rocker_flips_and_stays():
   assert abs(run(1, 5.0, 100) - on) < 0.01  # pressed over to on
   assert abs(run(1, 0.0, 100) - on) < 0.01  # stays on
   assert abs(run(-1, 5.0, 100)) < 0.01  # back end: off again
+
+
+def test_tong_squeezes_shut_and_springs_open():
+  (joint,) = ARTICULATIONS["tong_pd"]
+  assert joint.kind == "hinge" and joint.rest == 0.0
+  model = compound_spec("tong_pd").compile()
+  assert [model.body(i).name for i in range(1, model.nbody)] == ["cube", "cube_arm"]
+  rigid = compound_spec("tong").compile()
+  np.testing.assert_allclose(sum(model.body_mass), sum(rigid.body_mass))
+  # The base held fixed: the spring keeps the arm open against 1 N at its
+  # COM (partly), 3 N squeezes it shut against the stop.
+  spec = compound_spec("tong_pd")
+  spec.option.timestep = 0.01
+  spec.delete(spec.joint("cube_freejoint"))
+  model = spec.compile()
+  model.opt.gravity[:] = 0.0
+  hinge, arm = model.joint("cube_arm_joint"), model.body("cube_arm").id
+
+  def angle(force: float) -> float:
+    data = mujoco.MjData(model)
+    for _ in range(500):
+      data.xfrc_applied[arm, :3] = (0.0, 0.0, -force)
+      mujoco.mj_step(model, data)
+    return float(data.qpos[hinge.qposadr[0]])
+
+  assert abs(angle(0.0)) < 0.001
+  assert 0.01 < angle(1.0) < joint.range[1] / 2
+  assert abs(angle(3.0) - joint.range[1]) < 0.002
