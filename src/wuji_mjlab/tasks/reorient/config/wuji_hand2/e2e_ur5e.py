@@ -177,15 +177,16 @@ ORI_SIGMA = 0.2  # rad
 # exp(-err / 0.2) is ~0).
 OBJECT_POS_SIGMA = (POS_SIGMA, 3 * POS_SIGMA)
 OBJECT_ORI_SIGMA = (ORI_SIGMA, 3 * ORI_SIGMA)
-# Staged reward weights: every positive term 10, the press 20.
+# Staged reward weights: the positive terms 10, the fingers (tip positions,
+# hand shape) 20, the press 40.
 REWARD_WEIGHTS = {
   "wrist_position": 10.0,
   "wrist_orientation": 10.0,
-  "grasp_tip": 10.0,
-  "grasp_joint": 10.0,
+  "grasp_tip": 20.0,
+  "grasp_joint": 20.0,
   "object_position": 10.0,
   "object_orientation": 10.0,
-  "press": 20.0,
+  "press": 40.0,
   "arm_table": -10.0,  # once: the episode ends
   "hand_table_force": -0.05,  # per newton above the free force
   # Pick-up (before the grasp; RobustDexGrasp-style).

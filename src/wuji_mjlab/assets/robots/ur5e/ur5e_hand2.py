@@ -114,6 +114,25 @@ def palm_in_flange() -> tuple[np.ndarray, np.ndarray]:
   return _rotate(palm_in_mount, flip), _qmul(flip, mount_q_inv)
 
 
+def _flange_as_prism(ur: mujoco.MjSpec, sides: int = 16) -> None:
+  """The wrist_3 flange's collision cylinder as a convex 16-sided prism of
+  the same size: mujoco_warp 3.11's cylinder-cylinder multi-contact
+  narrowphase reads out of bounds (illegal memory access, the run dies) when
+  it meets an object's cylinder (a syringe barrel); cylinder-mesh is fine."""
+  for g in ur.geoms:
+    if g.type == mujoco.mjtGeom.mjGEOM_CYLINDER and (g.contype or g.conaffinity):
+      r, h = float(g.size[0]), float(g.size[1])
+      a = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
+      ring = np.stack((r * np.cos(a), r * np.sin(a)), -1)
+      verts = np.concatenate(
+        (np.c_[ring, np.full(sides, -h)], np.c_[ring, np.full(sides, h)])
+      )
+      name = f"{g.name or 'cylinder'}_prism_{id(g)}"
+      ur.add_mesh(name=name, uservert=verts.ravel().tolist())
+      g.type = mujoco.mjtGeom.mjGEOM_MESH
+      g.meshname = name
+
+
 def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
   """UR5e with the Wuji Hand 2 on its flange (hand names prefixed
   ``hand/``), keyframe ``home`` = ``UR5E_HOME`` with the hand at 0, and
@@ -139,6 +158,7 @@ def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
       condim=6,
       friction=[1.0, 0.005, 0.002],
     )
+  _flange_as_prism(ur)
   for key in list(ur.keys):  # Menagerie's arm-only keyframe; ``home`` below
     ur.delete(key)
   site = ur.site("attachment_site")
