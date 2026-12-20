@@ -51,6 +51,8 @@ wuji-mjlab-*-assets/
 experiments/
 *.npy
 *.npz
+# The benchmarks' episode sets define them: tracked.
+!src/wuji_mjlab/assets/benchmarks/**/*.npz
 *.log
 
 # Model files
