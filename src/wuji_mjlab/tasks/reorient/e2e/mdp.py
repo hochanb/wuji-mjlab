@@ -335,7 +335,8 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
     t = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=dev)  # noqa: E731
     self._g_obj_pos, self._g_obj_quat = t(g.object_pos), t(g.object_quat)
     self._g_tip_pts, self._g_tip_nrm = t(g.tip_points), t(g.tip_normals)
-    self._g_tip_w, self._g_joint_q = t(g.tip_weights), t(g.joint_q)
+    self._g_tip_w = t(g.tip_weights).clamp_min(cfg.min_tip_weight)
+    self._g_joint_q = t(g.joint_q)
     self._g_joint_w = t(g.joint_weights)
     names = self.object.body_names
     self._g_tip_body = torch.tensor(
@@ -379,6 +380,86 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
     self.grasp_index[env_ids] = torch.randint(
       0, rows, (len(env_ids),), device=self.device
     )
+    if self.cfg.reachable_goals is not None:
+      pos, quat, grasp = self._goal_table()
+      k = torch.randint(0, pos.shape[0], (len(env_ids),), device=self.device)
+      self.goal_pos_b[env_ids], self.goal_quat_b[env_ids] = pos[k], quat[k]
+      self.grasp_index[env_ids] = grasp[k]
+
+  def _goal_table(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(goal position, quaternion (base frame), goal grasp row) rows the arm
+    reaches (``cfg.reachable_goals``); solved once, then cached."""
+    if getattr(self, "_goal_table_cache", None) is not None:
+      return self._goal_table_cache
+    p = self.cfg.reachable_goals
+    count, seed = int(p.get("count", 2048)), int(p.get("seed", 0))
+    clearance, palm_box = float(p.get("clearance", 0.01)), p.get("palm_box")
+    env, robot, obj = self._env, self.robot, self.object
+    m = env.sim.mj_model
+    d = mujoco.MjData(m)
+    d.qpos[robot.indexing.joint_q_adr.cpu().numpy()] = (
+      robot.data.default_joint_pos[0].cpu().numpy()
+    )
+    free = obj.indexing.free_joint_q_adr.cpu().numpy()
+    d.qpos[free[:3]] = (5.0, 5.0, 5.0)  # the object out of the way
+    arm = [robot.find_joints(n)[0][0] for n in p["arm_joints"]]
+    qadr = robot.indexing.joint_q_adr.cpu().numpy()[arm]
+    dadr = robot.indexing.joint_v_adr.cpu().numpy()[arm]
+    lo = m.jnt_range[[m.dof_jntid[a] for a in dadr], 0]
+    hi = m.jnt_range[[m.dof_jntid[a] for a in dadr], 1]
+    palm = int(robot.indexing.body_ids[self.palm_body])
+    table = m.geom("robot/table").id
+    robot_geoms = _robot_collision_geoms(m, robot, table)
+    q_home = d.qpos[qadr].copy()
+    mujoco.mj_forward(m, d)
+    base_contacts = int(d.ncon)
+    # Candidates from the goal sampling (into the first envs' slots, restored).
+    ids = torch.arange(min(count, self.num_envs), device=self.device)
+    saved = self.goal_pos_b[ids].clone(), self.goal_quat_b[ids].clone()
+    cand_p, cand_q = [], []
+    for _ in range((count + len(ids) - 1) // len(ids)):
+      ObjectPoseGoalCommand._resample_command(self, ids)
+      cand_p.append(self.goal_pos_b[ids].clone())
+      cand_q.append(self.goal_quat_b[ids].clone())
+    self.goal_pos_b[ids], self.goal_quat_b[ids] = saved
+    cand_p = torch.cat(cand_p)[:count].cpu().numpy().astype(np.float64)
+    cand_q = torch.cat(cand_q)[:count].cpu().numpy().astype(np.float64)
+    rng = np.random.default_rng(seed)
+    gp = self._g_obj_pos.cpu().numpy().astype(np.float64)
+    gq = self._g_obj_quat.cpu().numpy().astype(np.float64)
+    keep_p, keep_q, keep_g = [], [], []
+    for pos, quat in zip(cand_p, cand_q, strict=True):
+      i = int(rng.integers(len(gp)))
+      # palm = goal * (object in palm)^-1
+      gqi = np.empty(4)
+      mujoco.mju_negQuat(gqi, gq[i])
+      palm_quat = np.empty(4)
+      mujoco.mju_mulQuat(palm_quat, quat, gqi)
+      off = np.empty(3)
+      mujoco.mju_rotVecQuat(off, gp[i], palm_quat)
+      d.qpos[qadr] = q_home
+      err_p, err_r = _palm_ik(m, d, palm, qadr, dadr, lo, hi, pos - off, palm_quat)
+      if err_p > 0.005 or err_r > 0.05:
+        continue
+      if not _clear_of_table(m, d, table, robot_geoms, base_contacts, clearance):
+        continue
+      if palm_box is not None and any(
+        not a <= v <= b for v, (a, b) in zip(d.xpos[palm], palm_box, strict=True)
+      ):
+        continue
+      keep_p.append(pos)
+      keep_q.append(quat)
+      keep_g.append(i)
+    if not keep_p:
+      raise RuntimeError("e2e: no reachable goal")
+    print(f"[e2e] goal table: {len(keep_p)} of {count} goals reachable", flush=True)
+    dev = self.device
+    self._goal_table_cache = (
+      torch.tensor(np.array(keep_p), dtype=torch.float32, device=dev),
+      torch.tensor(np.array(keep_q), dtype=torch.float32, device=dev),
+      torch.tensor(keep_g, dtype=torch.long, device=dev),
+    )
+    return self._goal_table_cache
 
   # -- wrist ---------------------------------------------------------------
   def palm_pose_w(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -566,6 +647,16 @@ class E2EGoalCommandCfg(ObjectPoseGoalCommandCfg):
   # ((x lo, x hi), (y lo, y hi), (z lo, z hi)) [m]; None: no cage. Leaving it
   # ends the episode (wrist_out_of_cage); the viewer draws it (yellow).
   wrist_cage: tuple[tuple[float, float], ...] | None = None
+  # Fingertip target weights raised to at least this (the goal grasps weight
+  # a press finger 1 and the others 0.1; 1.0: every finger counts).
+  min_tip_weight: float = 0.0
+  # Goals drawn only from a table of reachable ones (None: any goal of the
+  # range): candidates from the goal sampling, each with a goal grasp, kept
+  # where arm IK (CPU, solved once at the first resample) puts the palm at
+  # the grasp's pose for that object goal within 5 mm / 0.05 rad, the robot
+  # clear of the table and the palm in ``palm_box``. Keys: arm_joints,
+  # count, seed, clearance, palm_box.
+  reachable_goals: dict | None = None
 
   def build(self, env: ManagerBasedRlEnv) -> E2EGoalCommand:
     return E2EGoalCommand(self, env)
@@ -586,12 +677,37 @@ def _wrist_gate(cmd: E2EGoalCommand, pos_bound, pos_margin, ori_bound, ori_margi
   return pos, ori
 
 
-def _tip_score(cmd: E2EGoalCommand, scale: float = 0.02, angle_power: float = 2.0):
+def _tip_scores(
+  cmd: E2EGoalCommand,
+  scale: float = 0.02,
+  angle_power: float = 2.0,
+  wide: dict | None = None,
+) -> torch.Tensor:
+  """Each fingertip's score [N, 5]: exp(-offset / scale) x facing^power; with
+  ``wide`` ({"sigma", "margin"}) the offset's linear + exp mix instead
+  (_linear_exp), so a fingertip far off its target is still pulled back."""
   offset, cos = cmd.tip_errors()
   facing = (1.0 - torch.acos(cos.clamp(-1.0, 1.0)) / math.pi).pow(angle_power)
-  return _weighted_mean(
-    torch.exp(-offset.norm(dim=-1) / scale) * facing, cmd.tip_weights
-  )
+  d = offset.norm(dim=-1)
+  if wide is None:
+    return torch.exp(-d / scale) * facing
+  return _linear_exp(d, 0.0, wide["margin"], wide["sigma"]) * facing
+
+
+def _tip_score(
+  cmd: E2EGoalCommand,
+  scale: float = 0.02,
+  angle_power: float = 2.0,
+  wide: dict | None = None,
+):
+  return _weighted_mean(_tip_scores(cmd, scale, angle_power, wide), cmd.tip_weights)
+
+
+def _tip_score_min(cmd: E2EGoalCommand, wide: dict | None = None) -> torch.Tensor:
+  """The worst fingertip's score (fingers weighted > 0): lifting any one
+  finger off its target costs the whole gate."""
+  scores = _tip_scores(cmd, wide=wide).masked_fill(cmd.tip_weights <= 0.0, 1.0)
+  return scores.amin(-1)
 
 
 # Gates between the stages: (bound, margin) of the previous stage's error.
@@ -649,14 +765,17 @@ def wrist_orientation(
 
 
 def grasp_tip(
-  env, command_name: str = "object_goal", gate_floor: float = 0.0
+  env,
+  command_name: str = "object_goal",
+  gate_floor: float = 0.0,
+  tip_wide: dict | None = None,
 ) -> torch.Tensor:
   """Stage 3a: fingertips on their targets, gated by the wrist pose
-  (``gate_floor`` always paid)."""
+  (``gate_floor`` always paid); ``tip_wide``: see _tip_scores."""
   cmd = _cmd(env, command_name)
   pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
   gate = gate_floor + (1.0 - gate_floor) * pos_gate * ori_gate
-  return cmd.grasped_gate() * gate * _tip_score(cmd)
+  return cmd.grasped_gate() * gate * _tip_score(cmd, wide=tip_wide)
 
 
 def grasp_joint(
@@ -666,12 +785,16 @@ def grasp_joint(
   gate_floor: float = 0.3,
   joint_importance: tuple[float, ...] = (1.0, 1.0, 0.5, 0.3),
   joint_reduce: str = "max",
+  joint_wide: dict | None = None,
 ) -> torch.Tensor:
   """Stage 3a: the hand shape, gated by the wrist pose (``gate_floor`` always
   paid). As the grasp stage's ``grasp_joint_proximity``: joint errors scaled
   by ``joint_importance`` (base first); ``"max"``: per finger exp(-max /
   scale), w_joint-weighted mean over fingers; ``"mean"``: the
-  w_joint * importance weighted mean over every joint of exp(-e / scale)."""
+  w_joint * importance weighted mean over every joint of exp(-e / scale).
+  ``joint_wide`` ({"sigma", "margin"}, "max" only): each finger's max error
+  through _linear_exp instead of exp(-max / scale) (a finger far off its
+  shape still pulled back)."""
   cmd = _cmd(env, command_name)
   pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
   gate = gate_floor + (1.0 - gate_floor) * pos_gate * ori_gate
@@ -684,7 +807,11 @@ def grasp_joint(
     )
   gate = gate * cmd.grasped_gate()
   if joint_reduce == "max":
-    per_finger = torch.exp(-(err * importance).amax(-1) / scale)
+    e = (err * importance).amax(-1)
+    if joint_wide is None:
+      per_finger = torch.exp(-e / scale)
+    else:
+      per_finger = _linear_exp(e, 0.0, joint_wide["margin"], joint_wide["sigma"])
     return gate * _weighted_mean(per_finger, cmd.joint_weights)
   if joint_reduce != "mean":
     raise ValueError(f"joint_reduce must be 'max' or 'mean', got {joint_reduce!r}")
@@ -698,6 +825,17 @@ def _wrist_gate_product(cmd: E2EGoalCommand) -> torch.Tensor:
   (position x orientation gates, _WRIST_POS_GATE / _WRIST_ORI_GATE)."""
   pos_gate, ori_gate = _wrist_gate(cmd, *_WRIST_POS_GATE, *_WRIST_ORI_GATE)
   return pos_gate * ori_gate
+
+
+def _pose_gate(
+  cmd: E2EGoalCommand, floor: float, tip_gated: bool, tip_wide: dict | None = None
+) -> torch.Tensor:
+  """The object-pose terms' gate: floor + (1 - floor) x the wrist gate (x the
+  worst fingertip's score with ``tip_gated``, ``tip_wide``: see _tip_scores)."""
+  gate = _wrist_gate_product(cmd)
+  if tip_gated:
+    gate = gate * _tip_score_min(cmd, tip_wide)
+  return floor + (1.0 - floor) * gate
 
 
 def _grasp_gate(cmd: E2EGoalCommand) -> torch.Tensor:
@@ -714,15 +852,19 @@ def object_goal_position(
   wrist_gated: bool = False,
   wrist_gate_floor: float = 0.0,
   sigma: float | None = None,
+  tip_gated: bool = False,
+  tip_wide: dict | None = None,
 ) -> torch.Tensor:
   """The object at its base-frame goal position; ``gated``: only as far as
   the grasp holds (wrist pose x fingertips); ``wrist_gated``: only as far as
-  the palm sits at the goal grasp's pose relative to the object."""
+  the palm sits at the goal grasp's pose relative to the object (and with
+  ``tip_gated`` every fingertip on its target: the worst one counts), with
+  ``wrist_gate_floor`` always paid."""
   cmd = _cmd(env, command_name)
   r = _linear_exp(cmd.metrics["pos_error"], bound, margin, sigma)
   r = r * cmd.grasped_gate()
   if wrist_gated:
-    r = r * (wrist_gate_floor + (1.0 - wrist_gate_floor) * _wrist_gate_product(cmd))
+    r = r * _pose_gate(cmd, wrist_gate_floor, tip_gated, tip_wide)
   return _grasp_gate(cmd) * r if gated else r
 
 
@@ -735,6 +877,8 @@ def object_goal_orientation(
   wrist_gated: bool = False,
   wrist_gate_floor: float = 0.0,
   sigma: float | None = None,
+  tip_gated: bool = False,
+  tip_wide: dict | None = None,
 ) -> torch.Tensor:
   """The object at its base-frame goal orientation (``gated``,
   ``wrist_gated`` as above)."""
@@ -742,7 +886,7 @@ def object_goal_orientation(
   r = _linear_exp(cmd.metrics["ori_error"], bound, margin, sigma)
   r = r * cmd.grasped_gate()
   if wrist_gated:
-    r = r * (wrist_gate_floor + (1.0 - wrist_gate_floor) * _wrist_gate_product(cmd))
+    r = r * _pose_gate(cmd, wrist_gate_floor, tip_gated, tip_wide)
   return _grasp_gate(cmd) * r if gated else r
 
 
@@ -757,19 +901,14 @@ def press(
   ori_bound: float = 0.3,
   tip_bound: float = 0.01,
   gate_floor: float = 0.0,
-  neutral: float | None = None,
 ) -> torch.Tensor:
   """Stage 4: how far the articulation is pressed (0..1), as far as the
   object is at its base-frame goal pose (within ``pos_bound`` [m] /
   ``ori_bound`` [rad], smooth past them), the palm at the goal grasp's pose
   relative to it, the fingertips on their targets and ``finger``'s tip on its
-  (moving) target (within ``tip_bound``); ``gate_floor`` always paid.
-
-  With ``neutral`` the gate is signed instead (no floor): pressing pays
-  (gate - neutral) / (1 - neutral) above it, up to 1 at a full gate, and
-  costs (gate - neutral) / neutral below it, down to -1 at a zero gate
-  (``neutral`` 0.5: the gate mapped linearly onto -1..1). Only once
-  grasped, as the positive side."""
+  (moving) target (within ``tip_bound``); ``gate_floor`` always paid. No
+  penalty below the gate: a signed one made the policies lift the press
+  finger off rather than risk a press."""
   from wuji_mjlab.tasks.reorient.grasp_stage.mdp import _object_joints
 
   cmd = _cmd(env, command_name)
@@ -781,12 +920,7 @@ def press(
   ) * tolerance(cmd.metrics["ori_error"], bounds=(0.0, ori_bound), margin=ori_bound)
   finger_on = tolerance(tip, bounds=(0.0, tip_bound), margin=tip_bound)
   gate = pose * _wrist_gate_product(cmd) * _tip_score(cmd) * finger_on
-  if neutral is None:
-    gate = gate_floor + (1.0 - gate_floor) * gate
-  else:
-    gate = torch.where(
-      gate >= neutral, (gate - neutral) / (1.0 - neutral), (gate - neutral) / neutral
-    )
+  gate = gate_floor + (1.0 - gate_floor) * gate
   return gate * depth * cmd.grasped_gate()
 
 
@@ -942,6 +1076,69 @@ def _frame_from_facing(facing: np.ndarray, yaw: float) -> np.ndarray:
   return np.column_stack((c * x + s * z, y, -s * x + c * z))
 
 
+def _robot_collision_geoms(m: mujoco.MjModel, robot: Entity, table: int) -> np.ndarray:
+  """The robot's collision geoms (for the table clearance)."""
+  bodies = set(robot.indexing.body_ids.cpu().tolist())
+  return np.array(
+    [
+      g
+      for g in range(m.ngeom)
+      if g != table
+      and m.geom_bodyid[g] in bodies
+      and (m.geom_contype[g] or m.geom_conaffinity[g])
+    ]
+  )
+
+
+def _palm_ik(m, d, palm, qadr, dadr, lo, hi, palm_pos, palm_quat, iters: int = 150):
+  """Damped least squares on the arm joints (from ``d.qpos``) towards the
+  palm pose; returns the remaining position [m] and orientation [rad] error."""
+  jacp, jacr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+  err_p = err_r = np.inf
+  for _ in range(iters):
+    mujoco.mj_kinematics(m, d)
+    mujoco.mj_comPos(m, d)
+    e_pos = palm_pos - d.xpos[palm]
+    e_loc = np.empty(3)
+    mujoco.mju_subQuat(e_loc, palm_quat, d.xquat[palm])
+    e_rot = d.xmat[palm].reshape(3, 3) @ e_loc
+    err_p, err_r = np.linalg.norm(e_pos), np.linalg.norm(e_rot)
+    if err_p < 1e-3 and err_r < 1e-2:
+      break
+    mujoco.mj_jacBody(m, d, jacp, jacr, palm)
+    jac = np.vstack((jacp, jacr))[:, dadr]
+    e = np.concatenate((e_pos, e_rot))
+    dq = jac.T @ np.linalg.solve(jac @ jac.T + 0.05**2 * np.eye(6), e)
+    d.qpos[qadr] = np.clip(d.qpos[qadr] + np.clip(dq, -0.2, 0.2), lo, hi)
+  return err_p, err_r
+
+
+def _clear_of_table(m, d, table, robot_geoms, base_contacts, clearance) -> bool:
+  """At ``d.qpos``: the robot off the table, no contacts beyond
+  ``base_contacts``, and every robot collision geom over the table clear of
+  its top by ``clearance`` [m] (the arm's base stands beside it, on the
+  floor)."""
+  mujoco.mj_forward(m, d)
+  if any(table in (d.contact[i].geom1, d.contact[i].geom2) for i in range(d.ncon)):
+    return False
+  if d.ncon > base_contacts:
+    return False
+  table_top = float(m.geom_pos[table][2] + m.geom_size[table][2])
+  table_xy, table_half = m.geom_pos[table][:2], m.geom_size[table][:2]
+  rot = d.geom_xmat[robot_geoms].reshape(-1, 3, 3)
+  aabb = m.geom_aabb[robot_geoms]  # (centre, half extents), geom frame
+  corners = d.geom_xpos[robot_geoms, None] + np.einsum(
+    "gij,gkj->gki", rot, aabb[:, None, :3] + _BOX_SIGNS * aabb[:, None, 3:]
+  )
+  over = np.all(
+    (corners[..., :2].max(1) > table_xy - table_half)
+    & (corners[..., :2].min(1) < table_xy + table_half),
+    axis=1,
+  )
+  low = corners[over, :, 2].min() if over.any() else np.inf
+  return low >= table_top + clearance
+
+
 def pregrasp_table(
   env,
   arm_joints: tuple[str, ...],
@@ -1000,25 +1197,12 @@ def pregrasp_table(
   hi = m.jnt_range[[m.dof_jntid[a] for a in dadr], 1]
   palm = int(robot.indexing.body_ids[robot.find_bodies(palm_body)[0][0]])
   table = m.geom("robot/table").id
-  table_top = float(m.geom_pos[table][2] + m.geom_size[table][2])
-  table_xy, table_half = m.geom_pos[table][:2], m.geom_size[table][:2]
-  # Robot collision geoms, for the table clearance.
-  robot_bodies = set(robot.indexing.body_ids.cpu().tolist())
-  robot_geoms = np.array(
-    [
-      g
-      for g in range(m.ngeom)
-      if g != table
-      and m.geom_bodyid[g] in robot_bodies
-      and (m.geom_contype[g] or m.geom_conaffinity[g])
-    ]
-  )
+  robot_geoms = _robot_collision_geoms(m, robot, table)
   q_home = d.qpos[qadr].copy()
   mujoco.mj_forward(m, d)
   base_contacts = int(d.ncon)
   rng = np.random.default_rng(seed)
   grasp_pt = np.asarray(PALM_GRASP_POINT)
-  jacp, jacr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
   rows_q, rows_t = [], []
   for _ in range(count):
     target = np.array([rng.uniform(*x_range), rng.uniform(*y_range), target_z])
@@ -1034,42 +1218,10 @@ def pregrasp_table(
     palm_quat = np.empty(4)
     mujoco.mju_mat2Quat(palm_quat, rot.ravel())
     d.qpos[qadr] = q_home
-    err_p = err_r = np.inf
-    for _ in range(150):
-      mujoco.mj_kinematics(m, d)
-      mujoco.mj_comPos(m, d)
-      e_pos = palm_pos - d.xpos[palm]
-      e_loc = np.empty(3)
-      mujoco.mju_subQuat(e_loc, palm_quat, d.xquat[palm])
-      e_rot = d.xmat[palm].reshape(3, 3) @ e_loc
-      err_p, err_r = np.linalg.norm(e_pos), np.linalg.norm(e_rot)
-      if err_p < 1e-3 and err_r < 1e-2:
-        break
-      mujoco.mj_jacBody(m, d, jacp, jacr, palm)
-      jac = np.vstack((jacp, jacr))[:, dadr]
-      e = np.concatenate((e_pos, e_rot))
-      dq = jac.T @ np.linalg.solve(jac @ jac.T + 0.05**2 * np.eye(6), e)
-      d.qpos[qadr] = np.clip(d.qpos[qadr] + np.clip(dq, -0.2, 0.2), lo, hi)
+    err_p, err_r = _palm_ik(m, d, palm, qadr, dadr, lo, hi, palm_pos, palm_quat)
     if err_p > 0.005 or err_r > 0.05:
       continue
-    mujoco.mj_forward(m, d)
-    touches_table = any(
-      table in (d.contact[i].geom1, d.contact[i].geom2) for i in range(d.ncon)
-    )
-    # Every robot collision geom over the table clear of its top by
-    # ``clearance`` (the arm's base stands beside it, on the floor).
-    rot = d.geom_xmat[robot_geoms].reshape(-1, 3, 3)
-    aabb = m.geom_aabb[robot_geoms]  # (centre, half extents), geom frame
-    corners = d.geom_xpos[robot_geoms, None] + np.einsum(
-      "gij,gkj->gki", rot, aabb[:, None, :3] + _BOX_SIGNS * aabb[:, None, 3:]
-    )
-    over = np.all(
-      (corners[..., :2].max(1) > table_xy - table_half)
-      & (corners[..., :2].min(1) < table_xy + table_half),
-      axis=1,
-    )
-    low = corners[over, :, 2].min() if over.any() else np.inf
-    if touches_table or d.ncon > base_contacts or low < table_top + clearance:
+    if not _clear_of_table(m, d, table, robot_geoms, base_contacts, clearance):
       continue
     if palm_box is not None and any(
       not lo_ <= v <= hi_ for v, (lo_, hi_) in zip(d.xpos[palm], palm_box, strict=True)

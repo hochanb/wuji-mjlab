@@ -164,9 +164,25 @@ HAND_TABLE_MAX_FORCE = 30.0  # N
 # The floor of the gates on the object pose and finger terms: paid even
 # before the palm is in place.
 GATE_FLOOR = 0.2
-# The press gate, signed: pressing pays where the gate (pose, wrist, tips,
-# press finger) is above PRESS_NEUTRAL and costs below it (-1..1 at 0.5).
-PRESS_NEUTRAL = 0.5
+# The press gate (pose, wrist, tips, press finger) without a floor: pressing
+# pays only as far as the gate is open, and costs nothing otherwise (a signed
+# gate made the policies lift the press finger off rather than risk a press).
+PRESS_GATE_FLOOR = 0.0
+# The hand-shape reward for the e2e: every joint counts (the grasp stage's
+# importance 0.5 / 0.3 on the two distal joints let one finger fold away at
+# ~40 % of the reward); each finger's max joint error linear (0 at 2 rad) +
+# exp 0.3 / 0.9 rad, so a finger far off its shape is still pulled back
+# (exp(-1.6 rad / 0.3) ~ 0 left a thumb there).
+E2E_JOINT_REWARD_PARAMS = {
+  **_JOINT_REWARD_PARAMS,
+  "joint_importance": (1.0, 1.0, 1.0, 0.7),
+  "joint_wide": {"sigma": (0.3, 0.9), "margin": 2.0},
+}
+# Fingertip scores (grasp_tip, the object-pose gate): linear (0 at 30 cm) +
+# exp 2 / 6 cm, so a fingertip far off its target is still pulled back (a
+# thumb 17 cm off scored exp(-8.7) ~ 0 under exp(-d / 2 cm), and the min gate
+# below then stuck at its floor). The press gate keeps the narrow exp.
+TIP_WIDE = {"sigma": (0.02, 0.06), "margin": 0.3}
 # Pose rewards (palm relative to the object, the object's goal pose): the
 # mean of the linear tolerance and exp(-error / sigma).
 POS_SIGMA = 0.02  # m
@@ -175,17 +191,24 @@ ORI_SIGMA = 0.2  # rad
 # and one 3x wider, so the pull is strong from further out (the palm-relative
 # pose is already tight; the object's world pose stalled at ~0.7 rad, where
 # exp(-err / 0.2) is ~0).
-OBJECT_POS_SIGMA = (POS_SIGMA, 3 * POS_SIGMA)
+OBJECT_POS_SIGMA = (POS_SIGMA, 3 * POS_SIGMA, 0.15)
+# Its linear part: 0 at 1 + 20 cm (with 30 cm the object position stalled at
+# 4-5 cm, the spray's at 23 cm, where the pull was ~1.8 per metre).
+OBJECT_POS_MARGIN = 0.2
+# The press gate's pose and press-finger bounds, at the precision the
+# policies reach: with 1.5 cm / 1 cm the gate was ~0 everywhere.
+PRESS_POS_BOUND = 0.03
+PRESS_TIP_BOUND = 0.015
 OBJECT_ORI_SIGMA = (ORI_SIGMA, 3 * ORI_SIGMA)
 # Staged reward weights: the positive terms 10, the fingers (tip positions,
-# hand shape) 20, the press 40.
+# hand shape) and the object's goal pose 20, the press 40.
 REWARD_WEIGHTS = {
   "wrist_position": 10.0,
   "wrist_orientation": 10.0,
   "grasp_tip": 20.0,
   "grasp_joint": 20.0,
-  "object_position": 10.0,
-  "object_orientation": 10.0,
+  "object_position": 20.0,
+  "object_orientation": 20.0,
   "press": 40.0,
   "arm_table": -10.0,  # once: the episode ends
   "hand_table_force": -0.05,  # per newton above the free force
@@ -319,6 +342,16 @@ def build_e2e_ur5e_env_cfg(
       cone_yaw_deg=180.0,
       start_grasped=start == "held",
       wrist_cage=WRIST_CAGE,
+      # Every non-press finger's tip target counts as much as the press
+      # finger's (the goal grasps weight them 0.1).
+      min_tip_weight=1.0,
+      # Goals the arm can reach with the goal grasp (IK), palm in the cage.
+      reachable_goals={
+        "arm_joints": ARM_JOINTS,
+        "count": 2048,
+        "clearance": 0.01,
+        "palm_box": WRIST_CAGE,
+      },
     )
   }
 
@@ -380,17 +413,18 @@ def build_e2e_ur5e_env_cfg(
     "grasp_tip": RewardTermCfg(
       func=emdp.grasp_tip,
       weight=w["grasp_tip"],
-      params={**goal, "gate_floor": GATE_FLOOR},
+      params={**goal, "gate_floor": GATE_FLOOR, "tip_wide": TIP_WIDE},
     ),
     # The grasp stage's hand-shape parameters (joint importance, max reduce).
     "grasp_joint": RewardTermCfg(
       func=emdp.grasp_joint,
       weight=w["grasp_joint"],
-      params={**goal, **_JOINT_REWARD_PARAMS, "gate_floor": GATE_FLOOR},
+      params={**goal, **E2E_JOINT_REWARD_PARAMS, "gate_floor": GATE_FLOOR},
     ),
     # The object's base-frame goal pose and the fingers (above) pay as far as
     # the palm sits at the goal grasp's pose relative to the object (GATE_FLOOR
-    # always).
+    # always); the object pose also only as far as the worst fingertip is on
+    # its target (else the policies lift the non-press fingers off for it).
     "object_position": RewardTermCfg(
       func=emdp.object_goal_position,
       weight=w["object_position"],
@@ -399,6 +433,9 @@ def build_e2e_ur5e_env_cfg(
         "wrist_gated": True,
         "wrist_gate_floor": GATE_FLOOR,
         "sigma": OBJECT_POS_SIGMA,
+        "margin": OBJECT_POS_MARGIN,
+        "tip_gated": True,
+        "tip_wide": TIP_WIDE,
       },
     ),
     "object_orientation": RewardTermCfg(
@@ -409,6 +446,8 @@ def build_e2e_ur5e_env_cfg(
         "wrist_gated": True,
         "wrist_gate_floor": GATE_FLOOR,
         "sigma": OBJECT_ORI_SIGMA,
+        "tip_gated": True,
+        "tip_wide": TIP_WIDE,
       },
     ),
     "press": RewardTermCfg(
@@ -418,7 +457,9 @@ def build_e2e_ur5e_env_cfg(
         **goal,
         **articulation,
         "finger": joints[0].press_finger,
-        "neutral": PRESS_NEUTRAL,
+        "gate_floor": PRESS_GATE_FLOOR,
+        "pos_bound": PRESS_POS_BOUND,
+        "tip_bound": PRESS_TIP_BOUND,
       },
     ),
     "arm_table": RewardTermCfg(
