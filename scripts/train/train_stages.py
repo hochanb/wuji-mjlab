@@ -29,7 +29,8 @@ Algorithm: SAPG over 4 policies by default (rl/sapg.py: one shared actor and
 critic conditioned on a learned per-block vector, block 0 the leader that is
 evaluated and deployed, followers' data relabelled for the leader); ``--sapg M``
 sets the block count (a multiple of the GPU count, ``env.scene.num_envs`` per
-GPU divisible by the blocks on it), ``--sapg 0`` trains plain PPO. Block j's
+GPU divisible by the blocks on it), ``--sapg 0`` trains plain PPO;
+the SAPG actor is an LSTM (SimToolReal's) unless ``--no-lstm``. Block j's
 entropy coefficient is ``j * --sapg-entropy-step`` (0.0025): none for the
 leader, 0.0025 / 0.005 / 0.0075 for the followers with 4 blocks (SAPG's
 entropy variant, lambda_ent * follower index); with SAPG the agent's own
@@ -299,6 +300,14 @@ def main() -> None:
     help="SAPG over M policies (rl/sapg.py; M a multiple of the GPU count, "
     "block 0 the leader); 0: PPO",
   )
+  parser.add_argument(
+    "--lstm",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help="an LSTM actor (1024 units, layer norm, before the MLP; rl/sapg.py "
+    "SAPGRNNModel), as SimToolReal; the critic stays an MLP. Default: on "
+    "with SAPG (--no-lstm: the MLP actor); SAPG only",
+  )
   parser.add_argument("--sapg-embed-dim", type=int, default=32)
   parser.add_argument("--sapg-off-ratio", type=float, default=1.0)
   parser.add_argument(
@@ -323,6 +332,10 @@ def main() -> None:
     help="checkpoint of this training: continue after its iteration (new log dir)",
   )
   args, overrides = parser.parse_known_args()
+  if args.lstm and args.sapg <= 0:
+    raise SystemExit("--lstm: with SAPG only (--sapg M, M > 0)")
+  if args.lstm is None:
+    args.lstm = args.sapg > 0
   env_overrides = [o for o in overrides if o.startswith("env.")]
   agent_overrides = [o for o in overrides if o.startswith("agent.")]
   if len(env_overrides) + len(agent_overrides) != len(overrides):
@@ -384,6 +397,8 @@ def main() -> None:
       "gpu_ids": gpu_ids,
       "env_overrides": env_overrides,
       "sapg": args.sapg,
+      "lstm": args.lstm,
+      "init_from": args.init_from,
     },
   )
   sapg = None
@@ -393,6 +408,7 @@ def main() -> None:
       "embed_dim": args.sapg_embed_dim,
       "off_ratio": args.sapg_off_ratio,
       "entropy_step": args.sapg_entropy_step,
+      "recurrent": args.lstm,
     }
     n_gpus = len(gpu_ids) if gpu_ids else 1
     if args.sapg % n_gpus:

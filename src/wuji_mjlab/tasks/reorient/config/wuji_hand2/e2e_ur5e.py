@@ -23,6 +23,7 @@ from pathlib import Path
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.terminations import nan_detection
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
@@ -52,6 +53,7 @@ from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
   _WARMUP_SQUEEZE,
 )
 from wuji_mjlab.tasks.reorient.e2e import mdp as emdp
+from wuji_mjlab.tasks.reorient.e2e import simtoolreal_rewards as strr
 from wuji_mjlab.tasks.reorient.grasp_stage import mdp as gmdp
 from wuji_mjlab.tasks.reorient.mdp.actions import JointPositionDeltaActionCfg
 
@@ -298,6 +300,7 @@ def build_e2e_ur5e_env_cfg(
   goal_grasp: str | None = None,
   start: str = "held",
   task: str = "full",
+  reward: str = "gated",
   hand: str = DEFAULT_HAND,
 ) -> ManagerBasedRlEnvCfg:
   """The env for ``object_name``: starting grasps ``init_grasps`` (grasp
@@ -311,9 +314,16 @@ def build_e2e_ur5e_env_cfg(
   PICKUP_HOLD_STEPS) or "align" (from a pre-grasp start, pick the object up
   in any grasp and bring it to its goal pose: no goal grasp, no press, the
   goal grasp's observations left out; the goal grasp only picks the goals
-  the arm reaches)."""
+  the arm reaches). ``reward``: "gated" (the staged, gated rewards below)
+  or "simtoolreal" (align only: SimToolReal's progress rewards,
+  e2e.simtoolreal_rewards, with its success, delta goals, tolerance
+  curriculum and the critic's trackers; _use_simtoolreal_rewards)."""
   if task not in ("full", "pickup", "align"):
     raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup', 'align')")
+  if reward not in ("gated", "simtoolreal"):
+    raise ValueError(f"e2e ur5e: reward {reward!r} not in ('gated', 'simtoolreal')")
+  if reward == "simtoolreal" and task != "align":
+    raise ValueError("e2e ur5e: the simtoolreal rewards are for task='align'")
   if task in ("pickup", "align"):
     start = "pregrasp"
   if start not in ("held", "pregrasp"):
@@ -719,6 +729,10 @@ def build_e2e_ur5e_env_cfg(
       for k in GRASP_OBSERVATIONS:
         group.terms.pop(k, None)
 
+  curriculum = {}
+  if reward == "simtoolreal":
+    _use_simtoolreal_rewards(rewards, events, terminations, observations, curriculum)
+
   robot = get_ur5e_hand2_cfg(table=True, side=side)
   robot.init_state.joint_pos = {
     k: v for k, v in robot.init_state.joint_pos.items() if "finger" not in k
@@ -741,6 +755,7 @@ def build_e2e_ur5e_env_cfg(
     events=events,
     rewards=rewards,
     terminations=terminations,
+    curriculum=curriculum,
     viewer=ViewerConfig(
       origin_type=ViewerConfig.OriginType.ASSET_BODY,
       entity_name="robot",
@@ -769,6 +784,55 @@ def build_e2e_ur5e_env_cfg(
     decimation=2,  # 50 Hz
     episode_length_s=10.0,
   )
+
+
+# Kept with the simtoolreal rewards: the table and finger-safety penalties.
+SIMTOOLREAL_KEPT_REWARDS = ("arm_table", "hand_table_force", "finger_hyperextension")
+
+
+def _use_simtoolreal_rewards(
+  rewards, events, terminations, observations, curriculum
+) -> None:
+  """Swap the gated rewards for SimToolReal's (e2e.simtoolreal_rewards):
+  its progress terms and smoothness penalty, an episode end on the 50th goal
+  or a drop after the lift, the success-tolerance curriculum and the
+  critic's view of the trackers the rewards depend on."""
+  goal = {"command_name": "object_goal"}
+  for k in list(rewards):
+    if k not in SIMTOOLREAL_KEPT_REWARDS:
+      rewards.pop(k)
+  # Weight 1: the terms carry SimToolReal's coefficients.
+  for name in strr.TERMS:
+    rewards[f"str_{name}"] = RewardTermCfg(
+      func=strr.progress_term, weight=1.0, params={**goal, "name": name}
+    )
+  rewards["str_joint_velocity"] = RewardTermCfg(
+    func=strr.joint_velocity_l1, weight=1.0, params=goal
+  )
+  # Off unless set (env.rewards.termination_penalty.weight=100).
+  rewards["termination_penalty"] = RewardTermCfg(
+    func=strr.crash_terminated, weight=0.0, params=goal
+  )
+  events[strr.RESET_EVENT] = EventTermCfg(
+    func=strr.reset_progress,
+    mode="reset",
+    params={**goal, "arm_joints": ARM_JOINTS},
+  )
+  terminations["success"] = TerminationTermCfg(func=strr.success, params=goal)
+  terminations["dropped_after_lift"] = TerminationTermCfg(
+    func=strr.dropped_after_lift, params=goal
+  )
+  curriculum["success_tolerance"] = CurriculumTermCfg(
+    func=strr.tolerance_curriculum, params=goal
+  )
+  critic = observations["critic"].terms
+  for name, func in (
+    ("trackers", strr.critic_trackers),
+    ("keypoints_rel_goal", strr.critic_keypoints_rel_goal),
+    ("velocities", strr.critic_velocities),
+    ("progress", strr.critic_progress),
+  ):
+    critic[f"str_{name}"] = ObservationTermCfg(func=func, params=goal)
 
 
 def build_e2e_ur5e_stage_env_cfg(
@@ -852,6 +916,7 @@ def build_e2e_ur5e_align_stage_env_cfg(
   play: bool = False,
   wrist: bool = False,
   glove: bool = False,
+  reward: str = "gated",
 ) -> ManagerBasedRlEnvCfg:
   """Table to align for one stage of a training file (train_stages.py
   --task table_to_align): from a pre-grasp start pick the stage's object up
@@ -865,17 +930,41 @@ def build_e2e_ur5e_align_stage_env_cfg(
   if len(goals) != 1:
     raise ValueError(f"e2e ur5e: one goal grasp set per stage, got {len(goals)}")
   return build_e2e_ur5e_env_cfg(
-    obj.compound, play=play, goal_grasp=str(goals[0]), task="align", hand=training.hand
+    obj.compound,
+    play=play,
+    goal_grasp=str(goals[0]),
+    task="align",
+    reward=reward,
+    hand=training.hand,
   )
 
 
-# The three e2e tasks (train_stages.py --task): name -> (stage env builder,
+def build_e2e_ur5e_align_simtoolreal_stage_env_cfg(
+  training,
+  stage_index: int,
+  play: bool = False,
+  wrist: bool = False,
+  glove: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Table to align with SimToolReal's rewards (train_stages.py --task
+  table_to_align_simtoolreal)."""
+  return build_e2e_ur5e_align_stage_env_cfg(
+    training, stage_index, play, wrist, glove, reward="simtoolreal"
+  )
+
+
+# The e2e tasks (train_stages.py --task): name -> (stage env builder,
 # experiment name its runs log under).
 E2E_UR5E_TASKS = {
   # Pre-grasp start -> pick up (any grasp) -> the object's goal pose.
   "table_to_align": (
     build_e2e_ur5e_align_stage_env_cfg,
     "wuji_e2e_ur5e_table_to_align",
+  ),
+  # The same with SimToolReal's rewards (e2e.simtoolreal_rewards).
+  "table_to_align_simtoolreal": (
+    build_e2e_ur5e_align_simtoolreal_stage_env_cfg,
+    "wuji_e2e_ur5e_table_to_align_simtoolreal",
   ),
   # Held start (the training file's initial grasps) -> goal grasp -> goal
   # pose -> press.

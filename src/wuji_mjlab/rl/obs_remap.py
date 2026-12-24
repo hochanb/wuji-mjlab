@@ -29,6 +29,9 @@ import numpy as np
 import torch
 import yaml
 
+# The layer reading the normalised observation: an LSTM actor's input
+# weights (rl/sapg.py SAPGRNNModel), else the MLP's first layer.
+FIRST_LAYERS = ("rnn.rnn.weight_ih_l0", "mlp.0.weight")
 # An input whose normaliser std is below this in the source run was constant
 # there (e.g. the always-grasped latch of a held start).
 CONSTANT_STD = 1e-4
@@ -75,14 +78,15 @@ def remap_state(
   state: dict, src: dict, dst: dict, groups, obs: torch.Tensor | None = None
 ) -> tuple[dict, list[int]]:
   """``state`` (a model's state dict on ``src``) for a model on ``dst``: the
-  first layer's observation columns (``mlp.0.weight``; columns past the
+  first layer's observation columns (FIRST_LAYERS; columns past the
   observation, e.g. SAPG's block vector, kept) and the normaliser by term;
   new and constant inputs ignored, their normaliser from ``obs`` ([N, D] on
   ``dst``; mean 0, std 1 without it or where it is constant too). Returns
   the new state and the ignored inputs."""
   cols = column_map(src, dst, groups)
   n_src = int(state["obs_normalizer._mean"].shape[-1])
-  w = state["mlp.0.weight"]
+  first = FIRST_LAYERS[0] if FIRST_LAYERS[0] in state else FIRST_LAYERS[1]
+  w = state[first]
   new_w = torch.zeros(
     w.shape[0], len(cols) + w.shape[1] - n_src, dtype=w.dtype, device=w.device
   )
@@ -91,14 +95,14 @@ def remap_state(
   new_w[:, have] = w[:, src_cols]
   new_w[:, len(cols) :] = w[:, n_src:]
   out = dict(state)
-  out["mlp.0.weight"] = new_w
+  out[first] = new_w
   for key, fill in (("_mean", 0.0), ("_var", 1.0), ("_std", 1.0)):
     old = state[f"obs_normalizer.{key}"]
     new = torch.full((1, len(cols)), fill, dtype=old.dtype, device=old.device)
     new[0, have] = old[0, src_cols]
     out[f"obs_normalizer.{key}"] = new
   const = (out["obs_normalizer._std"][0] < CONSTANT_STD).nonzero().flatten()
-  out["mlp.0.weight"][:, const] = 0.0
+  out[first][:, const] = 0.0
   ignored = sorted(set(np.nonzero(cols < 0)[0].tolist()) | set(const.tolist()))
   idx = torch.as_tensor(ignored, dtype=torch.long, device=w.device)
   mean, var = torch.zeros(len(idx)), torch.ones(len(idx))

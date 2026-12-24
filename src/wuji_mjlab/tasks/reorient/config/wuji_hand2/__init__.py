@@ -512,9 +512,12 @@ register_mjlab_task(
   # 100-step rollouts at equal samples and time.
   rl_cfg=replace(
     _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "E2E_UR5e_Hand2_50Hz"),
-    # Teacher: the actor sees the deployable observations and the privileged
-    # ones; the critic everything, noise-free, and the contacts (asymmetric).
-    obs_groups={"actor": ("policy", "privileged"), "critic": ("critic",)},
+    # As SimToolReal: the actor sees only the deployable observations (an
+    # LSTM actor, train_stages.py, integrates their history); the critic
+    # everything, noise-free, with the privileged state and the contacts
+    # (asymmetric). A privileged teacher: agent.obs_groups.actor=[policy,
+    # privileged].
+    obs_groups={"actor": ("policy",), "critic": ("critic",)},
     num_steps_per_env=16,
     algorithm=replace(
       _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "").algorithm, num_mini_batches=8
