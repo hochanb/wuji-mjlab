@@ -174,14 +174,34 @@ def _check_unsupported(
     raise ValueError(f"Unsupported policy class for standalone export: {class_name!r}.")
 
 
+def _fold_sapg_leader(state_dict: dict[str, Any]) -> dict[str, Any]:
+  """A SAPG actor (rl/sapg.py: MLP input = normalized observations + the
+  sample's block vector) as the plain MLP of its leader: block 0's vector is
+  constant, so its share of the first layer goes into that layer's bias."""
+  if "block_embed" not in state_dict:
+    return state_dict
+  if any(k.startswith("rnn.") for k in state_dict):
+    raise ValueError("Recurrent SAPG actors are not supported by this export.")
+  if "block_log_std" in state_dict:
+    raise ValueError("SAPG per-block std (block_log_std) is not supported here.")
+  out = dict(state_dict)
+  embed = out.pop("block_embed")[0]
+  w, b = out["mlp.0.weight"], out["mlp.0.bias"]
+  obs_dim = w.shape[1] - embed.numel()
+  out["mlp.0.weight"] = w[:, :obs_dim].contiguous()
+  out["mlp.0.bias"] = b + w[:, obs_dim:] @ embed
+  return out
+
+
 def _resolve_export_state_dict(checkpoint: dict[str, Any]) -> dict[str, Any]:
-  """Resolve the actor state_dict from a supported checkpoint layout."""
+  """Resolve the actor state_dict from a supported checkpoint layout (a SAPG
+  actor as its leader's plain MLP)."""
   if not isinstance(checkpoint, dict):
     raise TypeError(f"Unsupported checkpoint type: {type(checkpoint)!r}")
   if isinstance(checkpoint.get("model_state_dict"), dict):
     return checkpoint["model_state_dict"]
   if isinstance(checkpoint.get("actor_state_dict"), dict):
-    return checkpoint["actor_state_dict"]
+    return _fold_sapg_leader(checkpoint["actor_state_dict"])
   if any(k.startswith("actor.") or k.startswith("mlp.") for k in checkpoint):
     return checkpoint
   raise KeyError(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Wuji Technology Co., Ltd.
-"""Train a grasp-stage task with PPO through the stages of a training file.
+"""Train a grasp-stage task with SAPG (or PPO) through the stages of a training
+file.
 
 ``--task`` picks the env built for each stage: ``grasp_stage`` (default),
 ``e2e`` (config/wuji_hand2/e2e.py, the grasp-stage env with the e2e changes)
@@ -20,13 +21,18 @@ held over from one stage's env to the next.
 With ``--gpu-ids 0,1`` one worker per GPU trains a single policy (rsl_rl
 multi-GPU, like ``train_rsl_rl.py``); ``env.scene.num_envs`` is per GPU.
 The wrist is fixed at the mount unless ``--wrist`` adds the actuated wrist.
+Algorithm: SAPG over 4 policies by default (rl/sapg.py: one shared actor and
+critic conditioned on a learned per-block vector, block 0 the leader that is
+evaluated and deployed, followers' data relabelled for the leader); ``--sapg M``
+sets the block count (a multiple of the GPU count, ``env.scene.num_envs`` per
+GPU divisible by the blocks on it), ``--sapg 0`` trains plain PPO.
 ``--resume <model.pt>`` continues a training from a checkpoint of it (the
 stages before the checkpoint's iteration are skipped; logs go to a new run).
 
 Usage:
   CUDA_VISIBLE_DEVICES=0 pixi run train-stages \\
     [--task grasp_stage|e2e] [--training <training.yaml>] [--gpu-ids 0,1] \\
-    [--wrist] \\
+    [--wrist] [--sapg M] \\
     [env.<path>=<value> ...] [agent.<path>=<value> ...]
 """
 
@@ -50,6 +56,7 @@ from mjlab.tasks.registry import load_rl_cfg
 from mjlab.utils.os import dump_yaml
 from mjlab.utils.torch import configure_torch_backends
 from wuji_mjlab.rl.runner import WujiOnPolicyRunner
+from wuji_mjlab.rl.sapg import SAPGVecEnvWrapper, sapg_train_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import TASK as E2E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import TASK as E2E_UR5E_TASK
@@ -123,6 +130,7 @@ def _train(
   max_stages: int | None = None,
   glove: bool = False,
   task: str = "grasp_stage",
+  sapg: dict | None = None,
 ) -> None:
   """Run every stage on this process's device (one call per GPU worker).
   With ``resume`` (a checkpoint of this training), continue from the
@@ -168,9 +176,21 @@ def _train(
         log_dir / "params" / f"obs_layout_stage{i}_{stage.name}.yaml",
         observation_layout(env),
       )
-    wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    if sapg:
+      wrapped = SAPGVecEnvWrapper(
+        env,
+        clip_actions=agent_cfg.clip_actions,
+        num_blocks=sapg["num_blocks"],
+        rank=rank,
+        world_size=int(os.environ.get("WORLD_SIZE", "1")),
+      )
+    else:
+      wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     if runner is None:
-      runner = WujiOnPolicyRunner(wrapped, asdict(agent_cfg), str(log_dir), device)
+      train_cfg = asdict(agent_cfg)
+      if sapg:
+        sapg_train_cfg(train_cfg, **sapg)
+      runner = WujiOnPolicyRunner(wrapped, train_cfg, str(log_dir), device)
       runner.add_git_repo_to_log(__file__)
       if resume is not None:
         runner.load(resume, map_location=device)
@@ -231,6 +251,22 @@ def main() -> None:
     help="run every stage in fresh worker processes (resuming from the previous "
     "stage's checkpoint, same log dir): all GPU memory is returned between "
     "stages",
+  )
+  parser.add_argument(
+    "--sapg",
+    type=int,
+    default=4,
+    metavar="M",
+    help="SAPG over M policies (rl/sapg.py; M a multiple of the GPU count, "
+    "block 0 the leader); 0: PPO",
+  )
+  parser.add_argument("--sapg-embed-dim", type=int, default=32)
+  parser.add_argument("--sapg-off-ratio", type=float, default=1.0)
+  parser.add_argument(
+    "--sapg-entropy-step",
+    type=float,
+    default=0.0,
+    help="block j's entropy coefficient: agent's entropy_coef + j * this",
   )
   parser.add_argument(
     "--resume",
@@ -294,14 +330,28 @@ def main() -> None:
       "process_per_stage": args.process_per_stage,
       "gpu_ids": gpu_ids,
       "env_overrides": env_overrides,
+      "sapg": args.sapg,
     },
   )
+  sapg = None
+  if args.sapg > 0:
+    sapg = {
+      "num_blocks": args.sapg,
+      "embed_dim": args.sapg_embed_dim,
+      "off_ratio": args.sapg_off_ratio,
+      "entropy_step": args.sapg_entropy_step,
+    }
+    n_gpus = len(gpu_ids) if gpu_ids else 1
+    if args.sapg % n_gpus:
+      raise SystemExit(f"SAPG: {args.sapg} blocks are not a multiple of {n_gpus} GPUs")
+    dump_yaml(log_dir / "params" / "sapg.yaml", sapg)
   print(
     f"[INFO] task {args.task}, {len(training.stages)} stage(s), "
     f"{training.total_iterations} "
     f"iterations, wrist {'actuated' if wrist else 'fixed'}, "
     f"{'glove' if args.glove else 'bare hand'}, "
-    f"GPUs {gpu_ids or 'default'}, logging to {log_dir}"
+    f"GPUs {gpu_ids or 'default'}, "
+    f"{f'SAPG over {args.sapg} policies' if sapg else 'PPO'}, logging to {log_dir}"
   )
 
   def run(resume: str | None, max_stages: int | None) -> None:
@@ -315,6 +365,7 @@ def main() -> None:
       max_stages,
       args.glove,
       args.task,
+      sapg,
     )
     if not args.process_per_stage and (gpu_ids is None or len(gpu_ids) == 1):
       if gpu_ids:
@@ -336,7 +387,12 @@ def main() -> None:
       workers_per_host=len(ids),
       backend=None,
       copy_env_vars=torchrunx.DEFAULT_ENV_VARS_FOR_COPY
-      + ("MUJOCO*", "WUJI_ACTION_DIAGNOSTICS", "WUJI_SIM_CHUNK_SIZE"),
+      + (
+        "MUJOCO*",
+        "WUJI_ACTION_DIAGNOSTICS",
+        "WUJI_SIM_CHUNK_SIZE",
+        "WUJI_SAPG_DEBUG",
+      ),
     ).run(_train, *train_args)
 
   if not args.process_per_stage:
