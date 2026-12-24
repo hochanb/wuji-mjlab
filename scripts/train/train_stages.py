@@ -26,8 +26,8 @@ critic conditioned on a learned per-block vector, block 0 the leader that is
 evaluated and deployed, followers' data relabelled for the leader); ``--sapg M``
 sets the block count (a multiple of the GPU count, ``env.scene.num_envs`` per
 GPU divisible by the blocks on it), ``--sapg 0`` trains plain PPO. Block j's
-entropy coefficient is ``j * --sapg-entropy-step`` (0.005): none for the
-leader, 0.005 / 0.010 / 0.015 for the followers with 4 blocks (SAPG's
+entropy coefficient is ``j * --sapg-entropy-step`` (0.0025): none for the
+leader, 0.0025 / 0.005 / 0.0075 for the followers with 4 blocks (SAPG's
 entropy variant, lambda_ent * follower index); with SAPG the agent's own
 ``entropy_coef`` defaults to 0 (an ``agent.algorithm.entropy_coef=`` override
 adds to every block).
@@ -270,10 +270,10 @@ def main() -> None:
   parser.add_argument(
     "--sapg-entropy-step",
     type=float,
-    default=0.005,
+    default=0.0025,
     help="block j's entropy coefficient: j * this (+ the agent's entropy_coef, "
     "0 with SAPG unless overridden); default with 4 blocks: leader 0, "
-    "followers 0.005, 0.010, 0.015",
+    "followers 0.0025, 0.005, 0.0075",
   )
   parser.add_argument(
     "--resume",
