@@ -1,0 +1,14 @@
+# E2E on the UR5e with the right hand, end to end (stapler_pd): the object on the table, the hand placed
+# near it by IK (pre-grasp start); pick it up, then the goal grasp goal_regrasp, the
+# base-frame goal pose and the press (train_stages.py --task
+# e2e_ur5e_pregrasp; the initial grasp set below is unused). One stage.
+version: 1
+hand: wuji_hand2_right
+encoding: {name: none, dim: 0}
+object_root: ../objects
+stages:
+  - name: full
+    objects: [stapler_pd]
+    init_grasps: {stapler_pd: [grasps/goal_regrasp]}
+    goal_grasps: {stapler_pd: [grasps/goal_regrasp]}
+    advance: {after_iterations: 20000}

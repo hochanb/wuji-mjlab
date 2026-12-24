@@ -4,7 +4,7 @@
 and observation layout, episode length, success criteria.
 
 Everything a method may not change lives here, apart from the episode sets
-(``assets/benchmarks/e2e_ur5e/*.npz``). The module depends only on mjlab and
+(``assets/benchmarks/e2e_ur5e/<side>/*.npz``, one per hand: SIDES). The module depends only on mjlab and
 the robot / object assets, never on a training pipeline: changing a training
 env's rewards, observations or resets does not change the benchmark. Bump
 ``VERSION`` whenever anything here changes, so results stay comparable only
@@ -18,6 +18,9 @@ from pathlib import Path
 VERSION = "e2e_ur5e-v1"  # v1: box-box contacts through box_box (DISABLEFLAGS)
 
 OBJECTS = ("stapler_pd", "spray_pd", "cutter_pd", "tong_pd", "syringe_pd")
+# The hand on the arm (each with its own episode sets); the left by default.
+SIDES = ("left", "right")
+DEFAULT_SIDE = "left"
 EPISODES_DIR = (
   Path(__file__).resolve().parents[2] / "assets" / "benchmarks" / "e2e_ur5e"
 )
@@ -44,7 +47,7 @@ HAND_DEFAULT = {
   r".*_finger[2-5]_joint3": 0.60,
   r".*_finger[2-5]_joint4": 0.30,
 }
-PALM_BODY = "right_palm_link"
+PALM_BODY = r"(right|left)_palm_link"
 FINGERTIP_SITES = r".*_finger[1-5]_tip"
 ARM_LINKS = (
   "shoulder_link",
@@ -100,5 +103,17 @@ LIFT_HOLD_STEPS = 10  # 0.2 s
 FINAL_STEPS = 50  # 1 s
 
 
-def episodes_path(object_name: str, split: str) -> Path:
-  return EPISODES_DIR / f"{object_name}_{split}.npz"
+def episodes_path(object_name: str, split: str, side: str = DEFAULT_SIDE) -> Path:
+  if side not in SIDES:
+    raise ValueError(f"bench: side {side!r} not in {SIDES}")
+  return EPISODES_DIR / side / f"{object_name}_{split}.npz"
+
+
+def episodes_side(robot_joint_names) -> str:
+  """The hand of an episode set (by its robot's finger joint names)."""
+  sides = {
+    s for s in SIDES if any(n.startswith(f"{s}_finger") for n in robot_joint_names)
+  }
+  if len(sides) != 1:
+    raise ValueError(f"bench: episode set hand joints of {sorted(sides)}")
+  return sides.pop()

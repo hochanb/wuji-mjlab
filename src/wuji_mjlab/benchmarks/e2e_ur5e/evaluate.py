@@ -67,14 +67,18 @@ def evaluate(
   device: str = "cuda:0",
   episodes: EpisodeSet | None = None,
   max_episodes: int | None = None,
+  side: str | None = None,
 ) -> dict:
   """Every episode of the set (or the first ``max_episodes``), ``num_envs``
   at a time, each played once from its start; returns the summary, the
-  per-episode records and the run's provenance."""
-  episodes = episodes or EpisodeSet.load(spec.episodes_path(object_name, split))
+  per-episode records and the run's provenance. ``side``: the hand (default:
+  the policy's ``side`` if it has one, else spec.DEFAULT_SIDE)."""
+  side = side or getattr(policy, "side", None) or spec.DEFAULT_SIDE
+  episodes = episodes or EpisodeSet.load(spec.episodes_path(object_name, split, side))
+  side = spec.episodes_side(episodes.meta.robot_joint_names)
   total = min(len(episodes), max_episodes or len(episodes))
   num_envs = min(num_envs or total, total)
-  cfg = make_env_cfg(object_name, num_envs)
+  cfg = make_env_cfg(object_name, num_envs, side)
   if hasattr(policy, "extend_env_cfg"):
     cfg = policy.extend_env_cfg(cfg)
   env = make_env(object_name, episodes, num_envs, mode="eval", device=device, cfg=cfg)
@@ -109,6 +113,7 @@ def evaluate(
   return {
     "benchmark": spec.VERSION,
     "object": object_name,
+    "side": side,
     "split": split,
     "summary": summarize(records),
     "episodes": records,
@@ -122,6 +127,12 @@ def main() -> None:
   p.add_argument("--policy", default="hold")
   p.add_argument("--policy-arg", action="append", default=[], metavar="KEY=VALUE")
   p.add_argument("--split", default="test")
+  p.add_argument(
+    "--side",
+    default=None,
+    choices=spec.SIDES,
+    help="the hand (default: the policy's, else the left)",
+  )
   p.add_argument("--num-envs", type=int, default=None)
   p.add_argument("--max-episodes", type=int, default=None)
   p.add_argument("--device", default="cuda:0")
@@ -129,7 +140,13 @@ def main() -> None:
   a = p.parse_args()
   policy = load_policy(a.policy, dict(kv.split("=", 1) for kv in a.policy_arg))
   result = evaluate(
-    policy, a.object, a.split, a.num_envs, a.device, max_episodes=a.max_episodes
+    policy,
+    a.object,
+    a.split,
+    a.num_envs,
+    a.device,
+    max_episodes=a.max_episodes,
+    side=a.side,
   )
   result["policy"] = {"name": a.policy, "args": a.policy_arg}
   print(json.dumps(result["summary"], indent=2))

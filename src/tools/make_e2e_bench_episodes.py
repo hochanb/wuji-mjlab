@@ -8,8 +8,11 @@ the reference.
 
 Run once per benchmark version; the benchmark itself only reads the files.
 
-  python src/tools/make_e2e_bench_episodes.py [--objects stapler_pd ...] \\
-      [--train 2048] [--test 256]
+  python src/tools/make_e2e_bench_episodes.py [--side left|right] \\
+      [--objects stapler_pd ...] [--train 2048] [--test 256]
+
+The side's sets come from its training files (e2e_ur5e_<object>_pregrasp_full
+.yaml for the left hand, ..._right.yaml for the right).
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ SHORT = {
 SEEDS = {"train": 0, "test": 1}
 
 
-def generate(object_name: str, split: str, count: int, device: str):
+def generate(object_name: str, split: str, count: int, device: str, side: str):
   import wuji_mjlab.tasks  # noqa: F401
   from mjlab.envs import ManagerBasedRlEnv
   from wuji_mjlab.assets.objects.inhand_object.compound_objects import ARTICULATIONS
@@ -42,7 +45,8 @@ def generate(object_name: str, split: str, count: int, device: str):
   from wuji_mjlab.tasks.reorient.config.wuji_hand2 import e2e_ur5e as E
   from wuji_mjlab.tasks.reorient.grasp_stage.schema import load_training
 
-  yaml = TRAININGS / f"e2e_ur5e_{SHORT[object_name]}_pregrasp_full.yaml"
+  suffix = "" if side == "left" else f"_{side}"
+  yaml = TRAININGS / f"e2e_ur5e_{SHORT[object_name]}_pregrasp_full{suffix}.yaml"
   training = load_training(str(yaml))
   cfg = E.build_e2e_ur5e_pregrasp_stage_env_cfg(training, 0, play=True)
   cfg.scene.num_envs = count
@@ -111,11 +115,13 @@ def main() -> None:
   p.add_argument("--train", type=int, default=2048)
   p.add_argument("--test", type=int, default=256)
   p.add_argument("--device", default="cuda:0")
+  p.add_argument("--side", default=spec.DEFAULT_SIDE, choices=spec.SIDES)
   a = p.parse_args()
   for obj in a.objects:
     for split, count in (("train", a.train), ("test", a.test)):
-      eps = generate(obj, split, count, a.device)
-      path = spec.episodes_path(obj, split)
+      eps = generate(obj, split, count, a.device, a.side)
+      path = spec.episodes_path(obj, split, a.side)
+      path.parent.mkdir(parents=True, exist_ok=True)
       eps.save(path)
       print(f"{obj} {split}: {len(eps)} episodes -> {path.relative_to(REPO)}")
       torch.cuda.empty_cache()

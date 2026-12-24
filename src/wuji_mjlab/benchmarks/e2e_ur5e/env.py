@@ -301,14 +301,18 @@ TERMINATIONS = ("time_out", "object_dropped", "arm_on_table", "blew_up")
 
 
 # -- the env ------------------------------------------------------------------
-def make_env_cfg(object_name: str, num_envs: int) -> ManagerBasedRlEnvCfg:
-  """The benchmark env cfg for ``object_name`` (episodes are attached by
-  make_env). Adapters may add observation groups, commands or sensors that
+def make_env_cfg(
+  object_name: str, num_envs: int, side: str = spec.DEFAULT_SIDE
+) -> ManagerBasedRlEnvCfg:
+  """The benchmark env cfg for ``object_name`` with the ``side`` hand
+  (episodes, of the same hand, are attached by make_env). Adapters may add observation groups, commands or sensors that
   only read the state; the physics, actions, resets and terminations are the
   benchmark's."""
   if object_name not in spec.OBJECTS:
     raise ValueError(f"bench: object {object_name!r} not in {spec.OBJECTS}")
-  robot = get_ur5e_hand2_cfg(table=True)
+  if side not in spec.SIDES:
+    raise ValueError(f"bench: side {side!r} not in {spec.SIDES}")
+  robot = get_ur5e_hand2_cfg(table=True, side=side)
   robot.init_state.joint_pos = {
     k: v for k, v in robot.init_state.joint_pos.items() if "finger" not in k
   } | spec.HAND_DEFAULT
@@ -417,7 +421,8 @@ def make_env(
     raise ValueError(
       f"bench: episode set version {episodes.meta.version}, bench {spec.VERSION}"
     )
-  cfg = cfg or make_env_cfg(object_name, num_envs)
+  side = spec.episodes_side(episodes.meta.robot_joint_names)
+  cfg = cfg or make_env_cfg(object_name, num_envs, side)
   cfg.scene.num_envs = num_envs
   cfg.seed = seed
   env = _BenchEnv(cfg, device, episodes, mode)

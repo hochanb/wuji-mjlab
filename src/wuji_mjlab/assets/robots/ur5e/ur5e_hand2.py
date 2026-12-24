@@ -8,7 +8,9 @@ revision eea4c74, 2026-11-23). The hand (``get_hand2_model_spec``: the hand on
 its calibration rig) is attached with the face of its calibration mount
 (``r_mount``, the mount's +z face at its origin) on the UR5e flange
 (``attachment_site``), the hand pointing out along the flange normal. The
-calibration jig (a visual of the rig) is left out.
+calibration jig (a visual of the rig) is left out. Either hand (``side``,
+"left" by default): the left one's mount sits on the flange as the right's
+does (wuji-description's l_mount), the hand mirrored across that plane.
 
 The arm's default pose is ``UR5E_HOME`` (keyframe ``home``, all hand joints 0).
 A table (a box from the floor, geom ``table``) stands under the hand there,
@@ -25,8 +27,8 @@ import mujoco
 import numpy as np
 
 from wuji_mjlab.assets.robots.wuji_hand2.hand2_model import (
-  HAND2_MOUNT_POS,
-  HAND2_MOUNT_ROT,
+  HAND2_MOUNT_IN_ASSET,
+  HAND2_SIDES,
   get_hand2_model_spec,
 )
 from wuji_mjlab.assets.robots.wuji_hand2.wuji_hand2_cfg import wuji_hand2_xml_path
@@ -94,22 +96,33 @@ def _rotate(v, q) -> np.ndarray:
   return out
 
 
-def _hand_spec() -> mujoco.MjSpec:
+DEFAULT_SIDE = "left"
+
+
+def _check_side(side: str) -> None:
+  if side not in HAND2_SIDES:
+    raise ValueError(f"hand side {side!r} not in {HAND2_SIDES}")
+
+
+def _hand_spec(side: str = DEFAULT_SIDE) -> mujoco.MjSpec:
   from wuji_mjlab.grasp_synth.synth import _get_spec
 
-  spec = get_hand2_model_spec(partial(_get_spec, wuji_hand2_xml_path("right")))
+  _check_side(side)
+  spec = get_hand2_model_spec(partial(_get_spec, wuji_hand2_xml_path(side)))
   spec.delete(spec.geom("jig_table_visual"))  # the calibration jig is not on the arm
   return spec
 
 
-def palm_in_flange() -> tuple[np.ndarray, np.ndarray]:
-  """The hand palm's pose in the UR5e flange (attachment_site) frame: the
-  mount face on the flange, flipped about x so that the mount's -z (towards
-  the palm) is the flange's +z."""
-  mount_q = np.asarray(HAND2_MOUNT_ROT, float)
+def palm_in_flange(side: str = DEFAULT_SIDE) -> tuple[np.ndarray, np.ndarray]:
+  """The hand asset's frame (the right hand's palm) in the UR5e flange
+  (attachment_site) frame: the mount face on the flange, flipped about x so
+  that the mount's -z (towards the palm) is the flange's +z."""
+  _check_side(side)
+  mount_pos, mount_q = HAND2_MOUNT_IN_ASSET[side]
+  mount_q = np.asarray(mount_q, float)
   mount_q /= np.linalg.norm(mount_q)
   mount_q_inv = mount_q * np.array([1.0, -1.0, -1.0, -1.0])
-  palm_in_mount = _rotate(-np.asarray(HAND2_MOUNT_POS, float), mount_q_inv)
+  palm_in_mount = _rotate(-np.asarray(mount_pos, float), mount_q_inv)
   flip = np.array([0.0, 1.0, 0.0, 0.0])
   return _rotate(palm_in_mount, flip), _qmul(flip, mount_q_inv)
 
@@ -133,8 +146,8 @@ def _flange_as_prism(ur: mujoco.MjSpec, sides: int = 16) -> None:
       g.meshname = name
 
 
-def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
-  """UR5e with the Wuji Hand 2 on its flange (hand names prefixed
+def get_ur5e_hand2_spec(table: bool = True, side: str = DEFAULT_SIDE) -> mujoco.MjSpec:
+  """UR5e with the Wuji Hand 2 (``side``) on its flange (hand names prefixed
   ``hand/``), keyframe ``home`` = ``UR5E_HOME`` with the hand at 0, and
   (``table``) the table under the hand."""
   ur = mujoco.MjSpec.from_file(str(UR5E_XML))
@@ -164,13 +177,13 @@ def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
   site = ur.site("attachment_site")
   site_q = np.asarray(site.quat, float)
   site_q /= np.linalg.norm(site_q)
-  pos, quat = palm_in_flange()
+  pos, quat = palm_in_flange(side)
   frame = ur.body("wrist_3_link").add_frame(
     name="hand_mount",
     pos=np.asarray(site.pos, float) + _rotate(pos, site_q),
     quat=_qmul(site_q, quat),
   )
-  ur.attach(_hand_spec(), frame=frame, prefix=HAND_PREFIX)
+  ur.attach(_hand_spec(side), frame=frame, prefix=HAND_PREFIX)
   model = ur.compile()
   qpos = np.zeros(model.nq)
   for name, value in zip(UR5E_ARM_JOINTS, UR5E_HOME, strict=True):
@@ -183,14 +196,14 @@ def get_ur5e_hand2_spec(table: bool = True) -> mujoco.MjSpec:
   return ur
 
 
-def _entity_spec(table: bool = True) -> mujoco.MjSpec:
-  spec = get_ur5e_hand2_spec(table=table)
+def _entity_spec(table: bool = True, side: str = DEFAULT_SIDE) -> mujoco.MjSpec:
+  spec = get_ur5e_hand2_spec(table=table, side=side)
   for key in list(spec.keys):  # the entity's init state is its keyframe
     spec.delete(key)
   return spec
 
 
-def get_ur5e_hand2_cfg(table: bool = True):
+def get_ur5e_hand2_cfg(table: bool = True, side: str = DEFAULT_SIDE):
   """mjlab EntityCfg of the UR5e with the Wuji Hand 2 (and ``table``): fixed
   base (mjlab wraps it in a mocap body), starting at ``UR5E_HOME`` with the
   hand open (all hand joints 0); the arm and hand keep their XML position
@@ -206,7 +219,7 @@ def get_ur5e_hand2_cfg(table: bool = True):
       },
       joint_vel={".*": 0.0},
     ),
-    spec_fn=partial(_entity_spec, table),
+    spec_fn=partial(_entity_spec, table, side),
     articulation=EntityArticulationInfoCfg(
       actuators=(XmlActuatorCfg(target_names_expr=(".*",)),),
       soft_joint_pos_limit_factor=0.95,

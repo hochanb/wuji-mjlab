@@ -59,17 +59,31 @@ def _last_raw_action(env) -> torch.Tensor:
 
 
 class WujiE2EPolicy:
-  def __init__(self, checkpoint: str, object_name: str, goal_grasp: str | None = None):
+  def __init__(
+    self,
+    checkpoint: str,
+    object_name: str,
+    goal_grasp: str | None = None,
+    hand: str | None = None,
+  ):
+    from wuji_mjlab.tasks.reorient.config.wuji_hand2 import e2e_ur5e as E
+
     self.checkpoint = Path(checkpoint)
     self.object_name = object_name
     self.goal_grasp = goal_grasp
+    self.hand = hand or E.DEFAULT_HAND
+    self.side = E.HAND_SIDES[self.hand]  # the benchmark's episode sets
 
   # -- env ---------------------------------------------------------------
   def extend_env_cfg(self, cfg):
     from wuji_mjlab.tasks.reorient.config.wuji_hand2 import e2e_ur5e as E
 
     train = E.build_e2e_ur5e_env_cfg(
-      self.object_name, play=True, goal_grasp=self.goal_grasp, start="pregrasp"
+      self.object_name,
+      play=True,
+      goal_grasp=self.goal_grasp,
+      start="pregrasp",
+      hand=self.hand,
     )
     c = train.commands["object_goal"]
     kw = {f.name: getattr(c, f.name) for f in fields(c) if f.init}
@@ -223,14 +237,16 @@ def _load_actor(checkpoint: Path, device) -> torch.nn.Module:
 
 
 def load(checkpoint: str, object: str = "", goal_grasp: str = "") -> WujiE2EPolicy:  # noqa: A002
-  """Factory for evaluate.py: ``object`` defaults to the run's training file's
-  (params/training.yaml), ``goal_grasp`` to the object's default goal grasp
-  set (e2e_ur5e.GOAL_GRASPS; bind checks it against the episode set's)."""
+  """Factory for evaluate.py: ``object`` and the hand default to the run's
+  training file's (params/training.yaml; the hand otherwise the left),
+  ``goal_grasp`` to the hand's default goal grasp set for the object
+  (e2e_ur5e.GOAL_GRASPS; bind checks it against the episode set's)."""
   import yaml
 
   training = Path(checkpoint).parent / "params" / "training.yaml"
-  if not object and training.exists():
-    object = yaml.safe_load(training.read_text())["stages"][0]["objects"][0]  # noqa: A001
+  data = yaml.safe_load(training.read_text()) if training.exists() else {}
+  if not object and data:
+    object = data["stages"][0]["objects"][0]  # noqa: A001
   if not object:
     raise ValueError("bench policy: object= needed (no params/training.yaml)")
-  return WujiE2EPolicy(checkpoint, object, goal_grasp or None)
+  return WujiE2EPolicy(checkpoint, object, goal_grasp or None, data.get("hand"))

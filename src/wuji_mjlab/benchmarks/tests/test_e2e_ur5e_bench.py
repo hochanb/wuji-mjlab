@@ -29,10 +29,12 @@ def test_benchmark_imports_no_training_code(path):
       assert not n.startswith(FORBIDDEN), f"{path.name} imports {n}"
 
 
+@pytest.mark.parametrize("side", spec.SIDES)
 @pytest.mark.parametrize("obj", spec.OBJECTS)
 @pytest.mark.parametrize("split", ("train", "test"))
-def test_episode_sets(obj, split):
-  eps = EpisodeSet.load(spec.episodes_path(obj, split))
+def test_episode_sets(obj, split, side):
+  eps = EpisodeSet.load(spec.episodes_path(obj, split, side))
+  assert spec.episodes_side(eps.meta.robot_joint_names) == side
   m, a = eps.meta, eps.arrays
   assert (m.version, m.object_name, m.split) == (spec.VERSION, obj, split)
   assert set(a) == set(ARRAYS)

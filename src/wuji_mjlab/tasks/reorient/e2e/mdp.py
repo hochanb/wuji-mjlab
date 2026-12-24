@@ -43,6 +43,9 @@ if TYPE_CHECKING:
   from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 _ROBOT = SceneEntityCfg("robot")
+# The palm body of either hand (``right_palm_link`` / ``left_palm_link``; the
+# robot carries one), as an entity body regex.
+PALM_BODY = r"(right|left)_palm_link"
 _OBJECT = SceneEntityCfg("object")
 
 
@@ -638,9 +641,9 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
 @dataclass(kw_only=True)
 class E2EGoalCommandCfg(ObjectPoseGoalCommandCfg):
   grasp_folder: str = ""
-  hand: str = "wuji_hand2_right"
+  hand: str = "wuji_hand2_left"
   robot_name: str = "robot"
-  palm_body: str = "right_palm_link"
+  palm_body: str = PALM_BODY
   tip_site_pattern: str = ".*_finger[1-5]_tip"
   # The episode starts with the object held (the goal terms count at once)
   # or on the table (they wait for the pick-up's grasped latch).
@@ -1002,8 +1005,8 @@ def reset_held_at_home(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | None,
   grasp_sets: tuple[str, ...],
-  hand: str = "wuji_hand2_right",
-  palm_body: str = "right_palm_link",
+  hand: str = "wuji_hand2_left",
+  palm_body: str = PALM_BODY,
   robot_cfg: SceneEntityCfg = _ROBOT,
   object_cfg: SceneEntityCfg = _OBJECT,
 ) -> None:
@@ -1153,7 +1156,7 @@ def pregrasp_table(
   seed: int = 0,
   clearance: float = 0.01,
   palm_box: tuple[tuple[float, float], ...] | None = None,
-  palm_body: str = "right_palm_link",
+  palm_body: str = PALM_BODY,
   robot_cfg: SceneEntityCfg = _ROBOT,
   object_cfg: SceneEntityCfg = _OBJECT,
 ) -> dict[str, torch.Tensor]:
@@ -1308,10 +1311,10 @@ def reset_pregrasp(
 # Hand keypoints: (body, offset in the body frame, weight); fingertips (pad
 # points on the tip sites) weigh 2.0 as in RobustDexGrasp, the rest 0.5.
 HAND_KEYPOINT_BODIES = (
-  ("right_palm_link", (0.0, 0.0, -0.04), 0.5),
-  ("right_palm_link", (0.0, 0.0, -0.08), 0.5),
+  (PALM_BODY, (0.0, 0.0, -0.04), 0.5),
+  (PALM_BODY, (0.0, 0.0, -0.08), 0.5),
   *(
-    (f"right_finger{f}_link{k}", (0.0, 0.0, 0.0), 0.5)
+    (f".*_finger{f}_link{k}", (0.0, 0.0, 0.0), 0.5)
     for f in range(1, 6)
     for k in (2, 3, 4)
   ),

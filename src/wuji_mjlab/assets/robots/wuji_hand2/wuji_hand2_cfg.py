@@ -154,6 +154,30 @@ WUJI_HAND2_TASK_NAMES: dict[str, dict[str, str]] = {
     "r_pinky_tip_sensor_frame": "right_finger5_tip_sensor_col",
   },
 }
+
+
+def _left_names(right: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+  """The left hand's task names: the right's with its prefixes (r_ / right_)
+  swapped (the left MJCF names its elements as the right's, l_ for r_)."""
+
+  def flip(name: str) -> str:
+    for r, left in (
+      ("wujihand2-right", "wujihand2-left"),
+      ("r_", "l_"),
+      ("right_", "left_"),
+    ):
+      if name.startswith(r):
+        return left + name.removeprefix(r)
+    raise ValueError(f"Wuji Hand 2 name {name!r} has no side prefix")
+
+  return {
+    kind: {flip(k): flip(v) for k, v in table.items()} for kind, table in right.items()
+  }
+
+
+WUJI_HAND2_TASK_NAMES_LEFT = _left_names(WUJI_HAND2_TASK_NAMES)
+HAND2_SIDES = ("right", "left")
+
 _RENAMED = ("body", "joint", "site", "actuator", "mesh")
 _UNCOVERED = (
   "sensors",
@@ -264,17 +288,20 @@ def _apply_task_names(
   return spec
 
 
+def _check_side(hand_side: str) -> None:
+  if hand_side not in HAND2_SIDES:
+    raise ValueError(f"Unsupported hand_side {hand_side!r}: {HAND2_SIDES}")
+
+
 def wuji_hand2_xml_path(hand_side: str = "right") -> Path:
-  """Return the Wuji Hand 2 MJCF path."""
-  if hand_side != "right":
-    raise ValueError(f"Unsupported hand_side '{hand_side}'. Only 'right' is supported.")
+  """Return the Wuji Hand 2 MJCF path (the left: the right one mirrored)."""
+  _check_side(hand_side)
   return _ASSET_DIR / "mjcf" / f"{hand_side}_mjlab.xml"
 
 
 def wuji_hand2_mesh_dir(hand_side: str = "right") -> Path:
   """Return the Wuji Hand 2 mesh directory."""
-  if hand_side != "right":
-    raise ValueError(f"Unsupported hand_side '{hand_side}'. Only 'right' is supported.")
+  _check_side(hand_side)
   return _ASSET_DIR / "meshes" / hand_side
 
 
@@ -289,7 +316,10 @@ def _get_assets(xml_path: Path, meshdir: str) -> dict[str, bytes]:
 def _get_spec(xml_path: Path) -> mujoco.MjSpec:
   spec = mujoco.MjSpec.from_file(str(xml_path))
   spec.assets = _get_assets(xml_path, spec.meshdir)
-  return _apply_task_names(spec, WUJI_HAND2_TASK_NAMES)
+  left = spec.modelname == "wujihand2-left"
+  return _apply_task_names(
+    spec, WUJI_HAND2_TASK_NAMES_LEFT if left else WUJI_HAND2_TASK_NAMES
+  )
 
 
 def get_wuji_hand2_cfg(hand_side: str = "right") -> EntityCfg:
