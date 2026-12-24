@@ -645,6 +645,10 @@ def build_e2e_ur5e_env_cfg(
         ls_iterations=20,
         impratio=10,
         cone="elliptic",
+        # Box-box pairs through MuJoCo's box_box primitive: mujoco_warp 3.11's
+        # convex (multiccd) box-box kernel reads out of bounds once the
+        # stapler's boxes press on each other (illegal memory access).
+        disableflags=("nativeccd",),
       ),
     ),
     decimation=2,  # 50 Hz
