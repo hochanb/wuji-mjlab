@@ -816,3 +816,81 @@ def get_compound_object_cfg(name: str) -> EntityCfg:
   from mjlab.entity import EntityCfg
 
   return EntityCfg(spec_fn=partial(compound_spec, name))
+
+
+# Part boxes: per compound, the slots of its big pieces, each a (name, parts)
+# group of parts on one body (indices into the compound's parts). Slots mean
+# the same across a category: 0 the body, 1 the moving part, 2 a second body
+# piece (the syringe's flange). Small pieces (hinge pins, the cutter's blade
+# inside the handle) are left out.
+PART_BOXES: dict[str, tuple[tuple[str, tuple[int, ...]], ...]] = {
+  "stapler_pd": (("base_plate", (0,)), ("lid", (2, 3, 4, 5))),
+  "tong_pd": (("lower_arm", (0, 2)), ("upper_arm", (3, 4))),
+  "cutter_pd": (("handle", (0,)), ("slider", (2,))),
+  "syringe_pd": (("barrel", (0, 2)), ("plunger", (3, 4)), ("flange", (1,))),
+  "spray_pd": (("can", (0,)), ("trigger", (1,))),
+}
+
+
+@dataclass(frozen=True)
+class PartBox:
+  """A slot's box in its body's frame (the compound spec's ``cube`` or
+  ``cube_<joint>``, all joints at 0): centre, axes (columns, the body's x, y,
+  z order) and half extents along them."""
+
+  name: str
+  body: str
+  center: tuple[float, float, float]
+  axes: tuple[tuple[float, float, float], ...]
+  half: tuple[float, float, float]
+
+
+def part_boxes(name: str) -> list[PartBox]:
+  """The compound's slot boxes (PART_BOXES): the tightest box around each
+  slot's parts in the frame of its largest part, the axes reordered to the
+  body's nearest (a box stays tight on the stapler's lid opened about its
+  hinge)."""
+  model = compound_spec(name).compile()
+  signs = np.array(np.meshgrid([-1, 1], [-1, 1], [-1, 1])).reshape(3, -1).T
+
+  def rot(q) -> np.ndarray:
+    m = np.zeros(9)
+    mujoco.mju_quat2Mat(m, np.asarray(q, float))
+    return m.reshape(3, 3)
+
+  boxes = []
+  for slot, parts in PART_BOXES[name]:
+    geoms = [
+      mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, "cube" if k == 0 else f"cube_{k}"
+      )
+      for k in parts
+    ]
+    bodies = {int(model.geom_bodyid[g]) for g in geoms}
+    if len(bodies) != 1:
+      raise ValueError(f"part box {name}/{slot}: parts on several bodies")
+    largest = max(geoms, key=lambda g: float(np.prod(model.geom_aabb[g, 3:])))
+    frame = rot(model.geom_quat[largest])
+    order = np.argmax(np.abs(frame), axis=1)
+    frame = frame[:, order] * np.sign(frame[np.arange(3), order])
+    pts = np.concatenate(
+      [
+        model.geom_pos[g]
+        + (model.geom_aabb[g, :3] + signs * model.geom_aabb[g, 3:])
+        @ rot(model.geom_quat[g]).T
+        for g in geoms
+      ]
+    )
+    local = pts @ frame
+    lo, hi = local.min(0), local.max(0)
+    body = model.body(bodies.pop()).name
+    boxes.append(
+      PartBox(
+        name=slot,
+        body=body,
+        center=tuple(((lo + hi) / 2 @ frame.T).tolist()),
+        axes=tuple(map(tuple, frame.tolist())),
+        half=tuple(((hi - lo) / 2).tolist()),
+      )
+    )
+  return boxes

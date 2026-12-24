@@ -291,6 +291,10 @@ def build_e2e_ur5e_env_cfg(
     "object_joint_pos": ObservationTermCfg(
       func=gmdp.articulation_joint_pos, params=articulation
     ),
+    # The object's big pieces as boxes (base frame), category slots.
+    "object_part_boxes": ObservationTermCfg(
+      func=emdp.object_part_boxes, params={"compound": object_name}
+    ),
     "goal_pose": ObservationTermCfg(
       func=mdp.generated_commands, params={"command_name": "object_goal"}
     ),

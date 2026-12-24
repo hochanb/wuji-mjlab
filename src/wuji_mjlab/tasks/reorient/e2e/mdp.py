@@ -1537,6 +1537,55 @@ def object_push(
   return torch.where(pu.grasped, torch.zeros_like(moved), moved)
 
 
+PART_BOX_SLOTS = 4  # box slots in the observation (compound_objects.PART_BOXES)
+PART_BOX_DIM = 13  # per slot: centre (3), the three half-axis vectors (9), present
+
+
+def object_part_boxes(
+  env: ManagerBasedRlEnv, compound: str, num_slots: int = PART_BOX_SLOTS
+) -> torch.Tensor:
+  """[N, num_slots * 13] the object's part boxes (compound_objects.PART_BOXES)
+  in the base frame, slot by slot: the centre, the box's three axes scaled by
+  its half extents (x, y, z of the box), and 1; slots the object has no box
+  for are all zeros."""
+  from wuji_mjlab.assets.objects.inhand_object.compound_objects import part_boxes
+
+  obj: Entity = env.scene[_OBJECT.name]
+  cache = env.__dict__.setdefault("_wuji_part_boxes", {})
+  if compound not in cache:
+    boxes = part_boxes(compound)
+    if len(boxes) > num_slots:
+      raise ValueError(f"{compound}: {len(boxes)} part boxes, {num_slots} slots")
+    bodies = [obj.find_bodies(b.body, preserve_order=True)[0][0] for b in boxes]
+    dev = env.device
+    cache[compound] = (
+      torch.tensor(bodies, device=dev, dtype=torch.long),
+      torch.tensor([b.center for b in boxes], device=dev, dtype=torch.float32),
+      # [S, 3, 3]: columns the box axes times the half extents (body frame).
+      torch.tensor(
+        [np.asarray(b.axes) * np.asarray(b.half) for b in boxes],
+        device=dev,
+        dtype=torch.float32,
+      ),
+    )
+  bodies, center, axes = cache[compound]
+  n, s = env.num_envs, len(bodies)
+  base_pos, base_quat = _base_pose(env)
+  pos = obj.data.body_link_pos_w[:, bodies]  # [N, S, 3]
+  quat = obj.data.body_link_quat_w[:, bodies]  # [N, S, 4]
+  bq = base_quat[:, None].expand(n, s, 4)
+  q_b = quat_mul(quat_inv(bq), quat)  # body orientations, base frame
+  p_b = quat_apply_inverse(bq, pos - base_pos[:, None])
+  r = matrix_from_quat(q_b)  # [N, S, 3, 3]
+  c = p_b + (r @ center[None, :, :, None]).squeeze(-1)
+  ax = (r @ axes[None]).transpose(-1, -2)  # [N, S, 3 axes, 3]
+  out = torch.zeros(n, num_slots, PART_BOX_DIM, device=env.device)
+  out[:, :s, :3] = c
+  out[:, :s, 3:12] = ax.reshape(n, s, 9)
+  out[:, :s, 12] = 1.0
+  return out.reshape(n, -1)
+
+
 def grasped_flag(env, command_name: str = "object_goal") -> torch.Tensor:
   """[N, 1] the grasped latch (observation)."""
   return _pickup(env, command_name).grasped.float()[:, None]
