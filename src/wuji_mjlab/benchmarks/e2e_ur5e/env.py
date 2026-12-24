@@ -389,6 +389,7 @@ def make_env_cfg(object_name: str, num_envs: int) -> ManagerBasedRlEnvCfg:
         ls_iterations=spec.LS_ITERATIONS,
         impratio=spec.IMPRATIO,
         cone=spec.CONE,
+        disableflags=spec.DISABLEFLAGS,
       ),
     ),
     decimation=spec.DECIMATION,

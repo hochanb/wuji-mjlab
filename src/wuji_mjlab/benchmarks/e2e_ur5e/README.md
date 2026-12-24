@@ -1,4 +1,4 @@
-# E2E UR5e benchmark (`e2e_ur5e-v0`)
+# E2E UR5e benchmark (`e2e_ur5e-v1`)
 
 A UR5e arm with the Wuji Hand 2 over a table. Each episode places one
 articulated object (stapler, spray, cutter, tongs or syringe) on the table

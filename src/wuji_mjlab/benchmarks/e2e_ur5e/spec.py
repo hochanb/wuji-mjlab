@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-VERSION = "e2e_ur5e-v0"
+VERSION = "e2e_ur5e-v1"  # v1: box-box contacts through box_box (DISABLEFLAGS)
 
 OBJECTS = ("stapler_pd", "spray_pd", "cutter_pd", "tong_pd", "syringe_pd")
 EPISODES_DIR = (
@@ -63,6 +63,10 @@ IMPRATIO = 10
 CONE = "elliptic"
 NCONMAX = 64
 NJMAX = 384  # the syringe needs > 256
+# Box-box pairs through MuJoCo's box_box primitive: mujoco_warp 3.11's convex
+# (multiccd) box-box kernel reads out of bounds once the stapler's boxes press
+# on each other (illegal memory access).
+DISABLEFLAGS = ("nativeccd",)
 EPISODE_LENGTH_S = 10.0  # 500 control steps
 
 # -- action ----------------------------------------------------------------------
