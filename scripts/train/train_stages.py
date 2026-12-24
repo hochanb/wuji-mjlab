@@ -25,7 +25,11 @@ Algorithm: SAPG over 4 policies by default (rl/sapg.py: one shared actor and
 critic conditioned on a learned per-block vector, block 0 the leader that is
 evaluated and deployed, followers' data relabelled for the leader); ``--sapg M``
 sets the block count (a multiple of the GPU count, ``env.scene.num_envs`` per
-GPU divisible by the blocks on it), ``--sapg 0`` trains plain PPO.
+GPU divisible by the blocks on it), ``--sapg 0`` trains plain PPO. Block j's
+entropy coefficient is the agent's ``entropy_coef`` (0.001, the leader's, as
+PPO's) plus ``j * --sapg-entropy-step`` (0.001): followers explore more, up to
+4x the leader's with 4 blocks (SAPG's entropy variant; the authors' leader has
+none, ours keeps PPO's working value).
 ``--resume <model.pt>`` continues a training from a checkpoint of it (the
 stages before the checkpoint's iteration are skipped; logs go to a new run).
 
@@ -265,8 +269,9 @@ def main() -> None:
   parser.add_argument(
     "--sapg-entropy-step",
     type=float,
-    default=0.0,
-    help="block j's entropy coefficient: agent's entropy_coef + j * this",
+    default=0.001,
+    help="block j's entropy coefficient: agent's entropy_coef + j * this "
+    "(default with 4 blocks: leader 0.001, followers 0.002, 0.003, 0.004)",
   )
   parser.add_argument(
     "--resume",
