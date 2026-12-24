@@ -18,6 +18,7 @@ gated by that; the press gated by all of it; table contacts charged.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from mjlab.envs import ManagerBasedRlEnvCfg
@@ -32,6 +33,7 @@ from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.tasks.velocity import mdp
 from mjlab.terrains import TerrainEntityCfg
+from mjlab.utils.noise import UniformNoiseCfg as Unoise
 from mjlab.viewer import ViewerConfig
 
 from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
@@ -284,17 +286,16 @@ def build_e2e_ur5e_env_cfg(
   }
   goal = {"command_name": "object_goal"}
 
-  policy = {
-    "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel),
-    "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel),
-    "object_pose": ObservationTermCfg(func=emdp.object_pose_b, params=goal),
-    "object_joint_pos": ObservationTermCfg(
-      func=gmdp.articulation_joint_pos, params=articulation
-    ),
-    # The object's big pieces as boxes (base frame), category slots.
-    "object_part_boxes": ObservationTermCfg(
-      func=emdp.object_part_boxes, params={"compound": object_name}
-    ),
+  # Observations. policy: what a deployed robot has (proprioception, the
+  # tracked object pose and part boxes, the goal and what follows from them),
+  # noisy unless play; privileged: simulator-only (the randomized physics,
+  # the object's exact articulation state and velocity, the hand-object
+  # distances and grasp latch), the teacher actor's extra input; critic:
+  # both, noise-free, and the hand-object contacts (asymmetric).
+  def noisy(n: float) -> Unoise:
+    return Unoise(n_min=-n, n_max=n)
+
+  goal_terms = {
     "goal_pose": ObservationTermCfg(
       func=mdp.generated_commands, params={"command_name": "object_goal"}
     ),
@@ -303,15 +304,44 @@ def build_e2e_ur5e_env_cfg(
     "wrist_target": ObservationTermCfg(func=emdp.wrist_target, params=goal),
     "tip_error": ObservationTermCfg(func=emdp.tip_error, params=goal),
     "joint_goal": ObservationTermCfg(func=emdp.joint_goal, params=goal),
+  }
+  policy = {
+    "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel, noise=noisy(0.005)),
+    "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel, noise=noisy(0.05)),
+    "object_pose": ObservationTermCfg(
+      func=emdp.object_pose_b, params=goal, noise=noisy(0.005)
+    ),
+    # The object's big pieces as boxes (base frame), category slots.
+    "object_part_boxes": ObservationTermCfg(
+      func=emdp.object_part_boxes,
+      params={"compound": object_name},
+      noise=noisy(0.003),
+    ),
+    **goal_terms,
+    "actions": ObservationTermCfg(func=mdp.last_action),
+  }
+  privileged = {
+    "physics": ObservationTermCfg(func=emdp.physics_params),
+    "object_joint_pos": ObservationTermCfg(
+      func=gmdp.articulation_joint_pos, params=articulation
+    ),
+    "object_velocity": ObservationTermCfg(func=emdp.object_velocity_b),
     # Pick-up: the grasped latch and the hand keypoints' distances to the
     # object surface (frozen once grasped).
     "grasped": ObservationTermCfg(func=emdp.grasped_flag, params=goal),
     "keypoint_distance": ObservationTermCfg(func=emdp.keypoint_distance, params=goal),
-    "actions": ObservationTermCfg(func=mdp.last_action),
+  }
+  critic = {
+    **{k: replace(t, noise=None) for k, t in policy.items()},
+    **privileged,
+    "hand_object_contacts": ObservationTermCfg(
+      func=emdp.contact_found, params={"sensor_name": "finger_object"}
+    ),
   }
   observations = {
     "policy": ObservationGroupCfg(dict(policy), enable_corruption=not play),
-    "critic": ObservationGroupCfg(dict(policy), enable_corruption=False),
+    "privileged": ObservationGroupCfg(dict(privileged), enable_corruption=False),
+    "critic": ObservationGroupCfg(dict(critic), enable_corruption=False),
   }
 
   # Delta targets: each step moves the last target by action * delta_scale
@@ -360,6 +390,18 @@ def build_e2e_ur5e_env_cfg(
   }
 
   events = {
+    # Object, hand and actuator physics per env (emdp.PHYSICS_PARAMS), the
+    # privileged "physics" observation; ranges via
+    # env.events.physics.params.ranges.<name>=[lo,hi].
+    "physics": EventTermCfg(
+      func=emdp.randomize_physics,
+      mode="startup",
+      params={
+        "arm_actuators": (r"shoulder_.*", "elbow", r"wrist_\d"),
+        "hand_actuators": (r".*_finger\d_joint\d_actuator",),
+        "ranges": dict(emdp.PHYSICS_RANGES),
+      },
+    ),
     # Puts the robot (its mocap root, and the table on it) at the env origin.
     "reset_base": EventTermCfg(
       func=mdp.reset_root_state_uniform,

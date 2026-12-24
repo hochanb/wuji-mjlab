@@ -509,6 +509,9 @@ register_mjlab_task(
   # 100-step rollouts at equal samples and time.
   rl_cfg=replace(
     _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "E2E_UR5e_Hand2_50Hz"),
+    # Teacher: the actor sees the deployable observations and the privileged
+    # ones; the critic everything, noise-free, and the contacts (asymmetric).
+    obs_groups={"actor": ("policy", "privileged"), "critic": ("critic",)},
     num_steps_per_env=16,
     algorithm=replace(
       _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "").algorithm, num_mini_batches=8

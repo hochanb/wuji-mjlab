@@ -80,7 +80,12 @@ class WujiE2EPolicy:
       *cfg.scene.sensors,
       *(s for s in train.scene.sensors if s.name not in have),
     )
-    terms = dict(train.observations["policy"].terms)
+    # The actor's observation groups in order (a teacher: policy and
+    # privileged; the benchmark env has no randomized physics, so "physics"
+    # reads nominal).
+    terms = {}
+    for group in self._actor_groups():
+      terms.update(train.observations[group].terms)
     terms["actions"] = ObservationTermCfg(func=_last_raw_action)
     cfg.observations[GROUP] = ObservationGroupCfg(terms, enable_corruption=False)
     self._train_actions = train.actions
@@ -130,6 +135,14 @@ class WujiE2EPolicy:
     self._net = _load_actor(self.checkpoint, dev)
     self._check_layout(env)
 
+  def _actor_groups(self) -> tuple[str, ...]:
+    """The run's actor observation groups (params/agent.yaml)."""
+    from wuji_mjlab.rl import onnx_export as ox
+
+    agent = ox._load_yaml(str(self.checkpoint.parent / "params" / "agent.yaml"))
+    groups = ((agent or {}).get("obs_groups") or {}).get("actor")
+    return tuple(groups or ("policy",))
+
   def _check_layout(self, env) -> None:
     """Our observation group against the run's recorded layout (term, size)."""
     import yaml
@@ -137,9 +150,11 @@ class WujiE2EPolicy:
     path = self.checkpoint.parent / "params" / "obs_layout_stage0_full.yaml"
     if not path.exists():
       return
+    layout = yaml.safe_load(path.read_text())
     want = [
       (t["term"], t["slice"][1] - t["slice"][0])
-      for t in yaml.safe_load(path.read_text())["policy"]
+      for group in self._actor_groups()
+      for t in layout[group]
     ]
     om = env.observation_manager
     got = list(
