@@ -26,10 +26,11 @@ critic conditioned on a learned per-block vector, block 0 the leader that is
 evaluated and deployed, followers' data relabelled for the leader); ``--sapg M``
 sets the block count (a multiple of the GPU count, ``env.scene.num_envs`` per
 GPU divisible by the blocks on it), ``--sapg 0`` trains plain PPO. Block j's
-entropy coefficient is the agent's ``entropy_coef`` (0.001, the leader's, as
-PPO's) plus ``j * --sapg-entropy-step`` (0.001): followers explore more, up to
-4x the leader's with 4 blocks (SAPG's entropy variant; the authors' leader has
-none, ours keeps PPO's working value).
+entropy coefficient is ``j * --sapg-entropy-step`` (0.005): none for the
+leader, 0.005 / 0.010 / 0.015 for the followers with 4 blocks (SAPG's
+entropy variant, lambda_ent * follower index); with SAPG the agent's own
+``entropy_coef`` defaults to 0 (an ``agent.algorithm.entropy_coef=`` override
+adds to every block).
 ``--resume <model.pt>`` continues a training from a checkpoint of it (the
 stages before the checkpoint's iteration are skipped; logs go to a new run).
 
@@ -269,9 +270,10 @@ def main() -> None:
   parser.add_argument(
     "--sapg-entropy-step",
     type=float,
-    default=0.001,
-    help="block j's entropy coefficient: agent's entropy_coef + j * this "
-    "(default with 4 blocks: leader 0.001, followers 0.002, 0.003, 0.004)",
+    default=0.005,
+    help="block j's entropy coefficient: j * this (+ the agent's entropy_coef, "
+    "0 with SAPG unless overridden); default with 4 blocks: leader 0, "
+    "followers 0.005, 0.010, 0.015",
   )
   parser.add_argument(
     "--resume",
@@ -290,6 +292,8 @@ def main() -> None:
   agent_cfg = load_rl_cfg(TASKS[args.task][0])
   agent_cfg.logger = "tensorboard"
   agent_cfg.upload_model = False
+  if args.sapg > 0:
+    agent_cfg.algorithm.entropy_coef = 0.0  # the blocks' own coefficients
   apply_overrides({"agent": agent_cfg}, agent_overrides)
   agent_cfg.max_iterations = training.total_iterations
 
