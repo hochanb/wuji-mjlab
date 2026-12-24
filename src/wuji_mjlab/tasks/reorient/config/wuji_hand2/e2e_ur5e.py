@@ -277,6 +277,17 @@ GOAL_OBSERVATIONS = (
   "tip_error",
   "joint_goal",
 )
+# task="align": the goal grasp and press terms and the goal grasp's
+# observations it leaves out (the object's goal pose stays). Its checkpoints
+# load into the other tasks by observation term name (rl/obs_remap.py).
+GRASP_REWARDS = (
+  "wrist_position",
+  "wrist_orientation",
+  "grasp_tip",
+  "grasp_joint",
+  "press",
+)
+GRASP_OBSERVATIONS = ("wrist_target", "tip_error", "joint_goal")
 
 
 def build_e2e_ur5e_env_cfg(
@@ -297,10 +308,13 @@ def build_e2e_ur5e_env_cfg(
   IK, PREGRASP). ``task``: "full" (goal grasp, goal pose, press) or
   "pickup" (pick the object up only, from a pre-grasp start: the pick-up
   rewards and penalties; success once it has stayed grasped for
-  PICKUP_HOLD_STEPS)."""
-  if task not in ("full", "pickup"):
-    raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup')")
-  if task == "pickup":
+  PICKUP_HOLD_STEPS) or "align" (from a pre-grasp start, pick the object up
+  in any grasp and bring it to its goal pose: no goal grasp, no press, the
+  goal grasp's observations left out; the goal grasp only picks the goals
+  the arm reaches)."""
+  if task not in ("full", "pickup", "align"):
+    raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup', 'align')")
+  if task in ("pickup", "align"):
     start = "pregrasp"
   if start not in ("held", "pregrasp"):
     raise ValueError(f"e2e ur5e: start {start!r} not in ('held', 'pregrasp')")
@@ -690,6 +704,21 @@ def build_e2e_ur5e_env_cfg(
     )
     commands["object_goal"].debug_vis = False
 
+  if task == "align":
+    # Any grasp: the object pose pays once grasped, ungated by the goal
+    # grasp's palm pose and fingertips.
+    for k in GRASP_REWARDS:
+      rewards.pop(k)
+    for k in ("object_position", "object_orientation"):
+      rewards[k].params = {
+        k2: v
+        for k2, v in rewards[k].params.items()
+        if k2 not in ("wrist_gated", "wrist_gate_floor", "tip_gated", "tip_wide")
+      }
+    for group in observations.values():
+      for k in GRASP_OBSERVATIONS:
+        group.terms.pop(k, None)
+
   robot = get_ur5e_hand2_cfg(table=True, side=side)
   robot.init_state.joint_pos = {
     k: v for k, v in robot.init_state.joint_pos.items() if "finger" not in k
@@ -815,3 +844,45 @@ def build_e2e_ur5e_pregrasp_stage_env_cfg(
     start="pregrasp",
     hand=training.hand,
   )
+
+
+def build_e2e_ur5e_align_stage_env_cfg(
+  training,
+  stage_index: int,
+  play: bool = False,
+  wrist: bool = False,
+  glove: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Table to align for one stage of a training file (train_stages.py
+  --task table_to_align): from a pre-grasp start pick the stage's object up
+  in any grasp and bring it to its goal pose (task="align"); the goal grasp
+  set only picks reachable goals."""
+  if wrist or glove:
+    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  stage = training.stages[stage_index]
+  (obj,) = stage.objects
+  goals = stage.goal_set_folders[obj.name]
+  if len(goals) != 1:
+    raise ValueError(f"e2e ur5e: one goal grasp set per stage, got {len(goals)}")
+  return build_e2e_ur5e_env_cfg(
+    obj.compound, play=play, goal_grasp=str(goals[0]), task="align", hand=training.hand
+  )
+
+
+# The three e2e tasks (train_stages.py --task): name -> (stage env builder,
+# experiment name its runs log under).
+E2E_UR5E_TASKS = {
+  # Pre-grasp start -> pick up (any grasp) -> the object's goal pose.
+  "table_to_align": (
+    build_e2e_ur5e_align_stage_env_cfg,
+    "wuji_e2e_ur5e_table_to_align",
+  ),
+  # Held start (the training file's initial grasps) -> goal grasp -> goal
+  # pose -> press.
+  "grasp_to_actuate": (build_e2e_ur5e_stage_env_cfg, "wuji_e2e_ur5e_grasp_to_actuate"),
+  # Pre-grasp start -> pick up -> goal grasp -> goal pose -> press.
+  "table_to_actuate": (
+    build_e2e_ur5e_pregrasp_stage_env_cfg,
+    "wuji_e2e_ur5e_table_to_actuate",
+  ),
+}

@@ -8,7 +8,11 @@ file.
 ``e2e_ur5e`` (config/wuji_hand2/e2e_ur5e.py, the hand on a UR5e holding
 the stage's object), ``e2e_ur5e_pickup`` (the same, picking the object up
 off the table only) or ``e2e_ur5e_pregrasp`` (picking it up, then the full
-task); each task id logs under its own experiment name.
+task), or the e2e tasks by name (e2e_ur5e.E2E_UR5E_TASKS): ``table_to_align``
+(pick up from the table, then the goal pose), ``grasp_to_actuate`` (held
+start: goal grasp, goal pose, press) and ``table_to_actuate`` (pick up,
+then the goal grasp, goal pose and press), each logging under its own
+experiment name.
 
 Each stage gets a freshly built env (``env.close()`` then a new env for the
 next stage's objects and grasps); the policy, optimiser and iteration count
@@ -55,21 +59,24 @@ from pathlib import Path
 import numpy as np
 import torch
 import wuji_mjlab.tasks  # noqa: F401
+import yaml
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_rl_cfg
 from mjlab.utils.os import dump_yaml
 from mjlab.utils.torch import configure_torch_backends
+from wuji_mjlab.rl.obs_remap import remap_state, run_layout
 from wuji_mjlab.rl.runner import WujiOnPolicyRunner
 from wuji_mjlab.rl.sapg import SAPGVecEnvWrapper, sapg_train_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import TASK as E2E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
-from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import TASK as E2E_UR5E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import (
+  E2E_UR5E_TASKS,
   build_e2e_ur5e_pickup_stage_env_cfg,
   build_e2e_ur5e_pregrasp_stage_env_cfg,
   build_e2e_ur5e_stage_env_cfg,
 )
+from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import TASK as E2E_UR5E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
   EXAMPLE_TRAINING,
   build_stage_env_cfg,
@@ -89,7 +96,12 @@ TASKS = {
   "e2e_ur5e": (E2E_UR5E_TASK, build_e2e_ur5e_stage_env_cfg),
   "e2e_ur5e_pickup": (E2E_UR5E_TASK, build_e2e_ur5e_pickup_stage_env_cfg),
   "e2e_ur5e_pregrasp": (E2E_UR5E_TASK, build_e2e_ur5e_pregrasp_stage_env_cfg),
+  # The e2e tasks by name (e2e_ur5e = grasp_to_actuate and e2e_ur5e_pregrasp
+  # = table_to_actuate, under their own experiment names).
+  **{name: (E2E_UR5E_TASK, build) for name, (build, _) in E2E_UR5E_TASKS.items()},
 }
+# Experiment names (log dirs) of tasks that do not log under their agent cfg's.
+EXPERIMENTS = {name: exp for name, (_, exp) in E2E_UR5E_TASKS.items()}
 
 
 def _sha256(path: Path) -> str:
@@ -136,10 +148,14 @@ def _train(
   glove: bool = False,
   task: str = "grasp_stage",
   sapg: dict | None = None,
+  init_from: str | None = None,
 ) -> None:
   """Run every stage on this process's device (one call per GPU worker).
   With ``resume`` (a checkpoint of this training), continue from the
-  iteration after the checkpoint's, skipping the stages before it."""
+  iteration after the checkpoint's, skipping the stages before it. With
+  ``init_from`` (a checkpoint of another training, e.g. another e2e task),
+  start from its actor and critic (iteration 0, fresh optimiser), the
+  observations matched by term name (rl/obs_remap.py)."""
   training = load_training(training_path)
   if torch.cuda.is_available():
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -201,6 +217,24 @@ def _train(
         runner.load(resume, map_location=device)
         runner.current_learning_iteration = start_it
         env.common_step_counter = common_steps
+      elif init_from is not None:
+        loaded = torch.load(init_from, weights_only=False, map_location=device)
+        src, dst = (
+          run_layout(init_from),
+          yaml.safe_load(yaml.safe_dump(observation_layout(env))),
+        )
+        ignored = {}
+        for model, groups in agent_cfg.obs_groups.items():
+          key = f"{model}_state_dict"
+          loaded[key], ignored[model] = remap_state(loaded[key], src, dst, groups)
+        runner.alg.load(loaded, {"actor": True, "critic": True}, True)
+        if rank == 0:
+          print(
+            f"[INFO] actor and critic from {init_from}, observations matched "
+            f"by term; inputs it lacked or held constant start ignored: "
+            f"{ {k: len(v) for k, v in ignored.items()} }",
+            flush=True,
+          )
     else:
       # Same env count and observation layout: keep the policy and storage.
       runner.env = wrapped
@@ -276,6 +310,14 @@ def main() -> None:
     "followers 0.0025, 0.005, 0.0075",
   )
   parser.add_argument(
+    "--init-from",
+    default=None,
+    help="checkpoint of another training (e.g. table_to_align or "
+    "grasp_to_actuate for table_to_actuate): start from its actor and critic "
+    "at iteration 0, observations matched by term name (terms it lacked, and "
+    "inputs constant in it, start ignored)",
+  )
+  parser.add_argument(
     "--resume",
     default=None,
     help="checkpoint of this training: continue after its iteration (new log dir)",
@@ -290,6 +332,8 @@ def main() -> None:
 
   training = load_training(args.training)  # validates every stage up front
   agent_cfg = load_rl_cfg(TASKS[args.task][0])
+  if args.task in EXPERIMENTS:
+    agent_cfg.experiment_name = EXPERIMENTS[args.task]
   agent_cfg.logger = "tensorboard"
   agent_cfg.upload_model = False
   if args.sapg > 0:
@@ -375,6 +419,7 @@ def main() -> None:
       args.glove,
       args.task,
       sapg,
+      args.init_from,
     )
     if not args.process_per_stage and (gpu_ids is None or len(gpu_ids) == 1):
       if gpu_ids:
