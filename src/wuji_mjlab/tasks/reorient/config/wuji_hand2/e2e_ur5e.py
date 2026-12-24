@@ -38,6 +38,7 @@ from mjlab.viewer import ViewerConfig
 
 from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
   ARTICULATIONS,
+  VARIANT_RANGES,
   get_compound_object_cfg,
 )
 from wuji_mjlab.assets.robots.ur5e.ur5e_hand2 import (
@@ -399,7 +400,8 @@ def build_e2e_ur5e_env_cfg(
       params={
         "arm_actuators": (r"shoulder_.*", "elbow", r"wrist_\d"),
         "hand_actuators": (r".*_finger\d_joint\d_actuator",),
-        "ranges": dict(emdp.PHYSICS_RANGES),
+        # The articulation's ranges per category (VARIANT_RANGES).
+        "ranges": {**emdp.PHYSICS_RANGES, **VARIANT_RANGES[object_name]["physics"]},
       },
     ),
     # Puts the robot (its mocap root, and the table on it) at the env origin.
