@@ -18,15 +18,18 @@ Afterwards:
 
 - goal: ``200 * max(d* - d, 0)``, d the largest distance between the
   object's keypoints and the goal's (4 corners of its bounding box, 1.5x);
-- success: within the tolerance of the goal pays 100 per step; 10 steps
-  within it, not necessarily in a row, reach the goal (1000 in all: the
+- success: within the tolerance of the goal pays 1000 / 25 per step; 25
+  steps within it (SimToolReal: 10; 25 = the benchmark's 0.5 s hold, as the
+  table_to_align goal sequence), not necessarily in a row, reach the goal
+  (1000 in all: the
   count is kept on leaving, as SimToolReal's default
   forceConsecutiveNearGoalSteps False; counting only consecutive steps while
   paying per step let a policy step out every 9 steps and collect the bonus
   without ever reaching the goal) and a new one is drawn near
   it (SimToolReal's delta goals, from the reachable-goal table: within
   0.1 m per axis and 90 deg), the goal tracker and the time limit restarted;
-  the 50th goal ends the episode. The tolerance follows SimToolReal's
+  the 20th goal ends the episode (SimToolReal: 50; goal_sequence.MAX_GOALS).
+  The tolerance follows SimToolReal's
   curriculum: from 10 cm, x0.9 whenever the recent episodes reached 3 goals
   on average, down to 2 cm.
 
@@ -45,6 +48,7 @@ import numpy as np
 import torch
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
+from wuji_mjlab.tasks.reorient.e2e import goal_sequence as gs
 from wuji_mjlab.tasks.reorient.e2e.mdp import _base_pose, _cmd, object_corners
 
 APPROACH = 50.0
@@ -54,7 +58,7 @@ LIFT_BONUS = 300.0
 LIFT_HEIGHT = 0.10  # above the spawn: the only way to count as lifted
 GOAL = 200.0
 SUCCESS_BONUS = 1000.0
-SUCCESS_STEPS = 10
+SUCCESS_STEPS = gs.HOLD_STEPS
 KEYPOINT_SCALE = 1.5
 ARM_VEL = 0.03
 HAND_VEL = 0.003
@@ -66,9 +70,9 @@ TOL_INTERVAL = 3000  # env steps between checks
 # Shrink when the episodes ended since the last check reached this many goals
 # on average (SimToolReal's tolerance_curriculum_success_threshold).
 TOL_MEAN_SUCCESSES = 3.0
-MAX_SUCCESSES = 50
-NEXT_GOAL_DISTANCE = 0.1
-NEXT_GOAL_DEGREES = 90.0
+MAX_SUCCESSES = gs.MAX_GOALS
+NEXT_GOAL_DISTANCE = gs.NEXT_GOAL_DISTANCE
+NEXT_GOAL_DEGREES = gs.NEXT_GOAL_DEGREES
 TERMS = ("approach", "lift", "lift_bonus", "goal", "success")
 
 _KEYPOINT_SIGNS = ((1, 1, 1), (1, 1, -1), (-1, -1, 1), (-1, -1, -1))
@@ -185,30 +189,10 @@ class ProgressState:
     }
 
   def _next_goal(self, ids: torch.Tensor) -> None:
-    """A new goal for ``ids`` near the reached one (the reachable-goal
-    table's rows of the same goal grasp); the goal tracker restarts and so
-    does the episode's time limit (SimToolReal resets progress_buf)."""
-    cmd = self.cmd
-    pos, quat, grasp = cmd._goal_table()  # [G, 3], [G, 4], [G]
-    gp, gq = cmd.goal_pos_b[ids], cmd.goal_quat_b[ids]
-    dp = (pos[None] - gp[:, None]).abs()  # [n, G, 3]
-    dot = (quat[None] * gq[:, None]).sum(-1).abs().clamp(max=1.0)
-    angle = 2.0 * torch.acos(dot)  # [n, G]
-    same = grasp[None] == cmd.grasp_index[ids][:, None]
-    moved = (dp.amax(-1) > 1e-4) | (angle > 1e-3)
-    ok = (
-      same
-      & moved
-      & (dp.amax(-1) <= NEXT_GOAL_DISTANCE)
-      & (angle <= np.radians(NEXT_GOAL_DEGREES))
-    )
-    # Uniform among the rows in range; without one, the nearest other row of
-    # the same grasp (metres + radians / 10).
-    score = torch.where(ok, torch.rand_like(angle), -1.0)
-    near = -(dp.norm(dim=-1) + angle / 10.0)
-    near = torch.where(same & moved, near, -1e9)
-    k = torch.where(ok.any(-1), score.argmax(-1), near.argmax(-1))
-    cmd.goal_pos_b[ids], cmd.goal_quat_b[ids] = pos[k], quat[k]
+    """A new goal for ``ids`` near the reached one (goal_sequence.
+    draw_next_goal); the goal tracker restarts and so does the episode's
+    time limit (SimToolReal resets progress_buf)."""
+    gs.draw_next_goal(self.cmd, ids, NEXT_GOAL_DISTANCE, NEXT_GOAL_DEGREES)
     self.kp_best[ids] = float("inf")
     self.near_steps[ids] = 0
     self.env.episode_length_buf[ids] = 0
