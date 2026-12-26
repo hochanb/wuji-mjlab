@@ -18,8 +18,12 @@ Afterwards:
 
 - goal: ``200 * max(d* - d, 0)``, d the largest distance between the
   object's keypoints and the goal's (4 corners of its bounding box, 1.5x);
-- success: within the tolerance of the goal pays 100 per step; 10
-  consecutive steps reach the goal (1000 in all) and a new one is drawn near
+- success: within the tolerance of the goal pays 100 per step; 10 steps
+  within it, not necessarily in a row, reach the goal (1000 in all: the
+  count is kept on leaving, as SimToolReal's default
+  forceConsecutiveNearGoalSteps False; counting only consecutive steps while
+  paying per step let a policy step out every 9 steps and collect the bonus
+  without ever reaching the goal) and a new one is drawn near
   it (SimToolReal's delta goals, from the reachable-goal table: within
   0.1 m per axis and 90 deg), the goal tracker and the time limit restarted;
   the 50th goal ends the episode. The tolerance follows SimToolReal's
@@ -164,7 +168,7 @@ class ProgressState:
     self.kp_best = torch.where(lifted, torch.minimum(kb, kp), self.kp_best)
 
     near = lifted & (kp <= self.tolerance)
-    self.near_steps = torch.where(near, self.near_steps + 1, 0)
+    self.near_steps = self.near_steps + near.long()  # kept on leaving (see above)
     reached = self.near_steps >= SUCCESS_STEPS
     self.successes = self.successes + reached.long()
     self.success = self.successes >= MAX_SUCCESSES  # ends the episode
