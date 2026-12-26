@@ -10,6 +10,11 @@ episode's goal pose and reference grasp instead of a sampled one) and its
 contact sensors; and it turns the policy's delta actions into the absolute
 joint targets the benchmark takes, as the training env's action terms do.
 
+Actors: an MLP (PPO, or a SAPG leader) or SAPG's LSTM actor (the leader's
+block vector, an LSTM state per env, cleared on its reset). The observation
+terms are the run's (params/obs_layout_*), so a module trained on a task
+with fewer terms (table_to_align: no goal grasp) runs here too.
+
   python -m wuji_mjlab.benchmarks.e2e_ur5e.evaluate --object stapler_pd \\
       --policy wuji_mjlab.tasks.reorient.e2e.bench_policy:load \\
       --policy-arg checkpoint=<run>/model_19999.pt
@@ -100,6 +105,12 @@ class WujiE2EPolicy:
     terms = {}
     for group in self._actor_groups():
       terms.update(train.observations[group].terms)
+    run = self._run_terms()
+    if run is not None:  # the run's terms, in its order
+      missing = [t for t in run if t not in terms]
+      if missing:
+        raise ValueError(f"bench policy: the run's observations {missing} are not ours")
+      terms = {t: terms[t] for t in run}
     terms["actions"] = ObservationTermCfg(func=_last_raw_action)
     cfg.observations[GROUP] = ObservationGroupCfg(terms, enable_corruption=False)
     self._train_actions = train.actions
@@ -147,6 +158,7 @@ class WujiE2EPolicy:
     self._delta, self._squeeze = torch.cat(delta), torch.cat(squeeze)
     self._target = robot.data.joint_pos[:, self._ids].clone()
     self._net = _load_actor(self.checkpoint, dev)
+    self._h = None  # the LSTM state (RecurrentActor), zeros at first
     self._check_layout(env)
 
   def _actor_groups(self) -> tuple[str, ...]:
@@ -157,14 +169,24 @@ class WujiE2EPolicy:
     groups = ((agent or {}).get("obs_groups") or {}).get("actor")
     return tuple(groups or ("policy",))
 
-  def _check_layout(self, env) -> None:
-    """Our observation group against the run's recorded layout (term, size)."""
+  def _layout(self) -> dict | None:
+    """The run's observation layout (its last stage's), or None."""
     import yaml
 
-    path = self.checkpoint.parent / "params" / "obs_layout_stage0_full.yaml"
-    if not path.exists():
+    files = sorted((self.checkpoint.parent / "params").glob("obs_layout_stage*.yaml"))
+    return yaml.safe_load(files[-1].read_text()) if files else None
+
+  def _run_terms(self) -> list[str] | None:
+    layout = self._layout()
+    if layout is None:
+      return None
+    return [t["term"] for g in self._actor_groups() for t in layout[g]]
+
+  def _check_layout(self, env) -> None:
+    """Our observation group against the run's recorded layout (term, size)."""
+    layout = self._layout()
+    if layout is None:
       return
-    layout = yaml.safe_load(path.read_text())
     want = [
       (t["term"], t["slice"][1] - t["slice"][0])
       for group in self._actor_groups()
@@ -184,12 +206,24 @@ class WujiE2EPolicy:
   # -- policy --------------------------------------------------------------
   def reset(self, env_ids: torch.Tensor) -> None:
     robot = self.env.scene["robot"]
-    pose = robot.data.joint_pos[env_ids][:, self._ids]
-    self._target[env_ids] = torch.clamp(pose + self._squeeze, self._lo, self._hi)
+    pose = robot.data.joint_pos[:, self._ids]
+    fresh = torch.clamp(pose + self._squeeze, self._lo, self._hi)
+    hit = torch.zeros(self.env.num_envs, 1, dtype=torch.bool, device=pose.device)
+    hit[env_ids] = True
+    # Out of place: act (in the benchmark's inference mode) made it an
+    # inference tensor, and the next batch's reset runs outside.
+    self._target = torch.where(hit, fresh, self._target)
     self.env.__dict__["_wuji_raw_action"][env_ids] = 0.0
+    if isinstance(self._net, RecurrentActor) and self._h is not None:
+      keep = torch.ones(self.env.num_envs, 1, device=self._target.device)
+      keep[env_ids] = 0.0
+      self._h = tuple(h * keep for h in self._h)  # out of place: inference tensors
 
   def act(self, obs: dict) -> torch.Tensor:
-    a = self._net(obs[GROUP])
+    if isinstance(self._net, RecurrentActor):
+      a, self._h = self._net(obs[GROUP], self._h)
+    else:
+      a = self._net(obs[GROUP])
     self.env.__dict__["_wuji_raw_action"].copy_(a)
     moved = torch.clamp(
       self._target + a.clamp(-1.0, 1.0) * self._delta, self._lo, self._hi
@@ -199,9 +233,88 @@ class WujiE2EPolicy:
     return self._target
 
 
+class RecurrentActor(torch.nn.Module):
+  """A SAPG LSTM actor (rl/sapg.py SAPGRNNModel) as its leader: normalized
+  observations and block 0's vector -> LSTM -> layer norm -> MLP (the
+  distribution's mean). ``forward(obs, h)`` -> (action, h), h the LSTM's
+  (h, c) of shape [layers, N, hidden] each (None: zeros)."""
+
+  def __init__(self, norm, embed, lstm, rnn_norm, mlp):
+    super().__init__()
+    self.norm, self.lstm, self.rnn_norm, self.mlp = norm, lstm, rnn_norm, mlp
+    self.register_buffer("embed", embed)
+
+  def forward(self, obs: torch.Tensor, h=None):
+    x = torch.cat([self.norm(obs), self.embed.expand(obs.shape[0], -1)], -1)
+    y, h = self.lstm(x[None], h)
+    return self.mlp(self.rnn_norm(y[0])), h
+
+
+def _load_recurrent_actor(sd: dict, agent: dict, device) -> RecurrentActor:
+  from rsl_rl.modules import (
+    MLP,
+    EmpiricalNormalization,
+    HeteroscedasticGaussianDistribution,
+  )
+
+  from wuji_mjlab.rl import onnx_export as ox
+
+  if "block_embed" not in sd:
+    raise ValueError("bench policy: a recurrent actor that is not SAPG's")
+  w_ih = sd["rnn.rnn.weight_ih_l0"]
+  hidden = int(sd["rnn.rnn.weight_hh_l0"].shape[1])
+  layers = 1 + max(
+    int(k.rsplit("_l", 1)[1]) for k in sd if k.startswith("rnn.rnn.weight_ih_l")
+  )
+  # (agent.yaml does not record the rnn type: an LSTM has 4 gates)
+  if w_ih.shape[0] != 4 * hidden:
+    raise ValueError("bench policy: a recurrent actor that is not an LSTM")
+  embed = sd["block_embed"][0]
+  obs_dim = int(w_ih.shape[1]) - embed.numel()
+  norm = torch.nn.Identity()
+  if "obs_normalizer._mean" in sd:
+    norm = EmpiricalNormalization(obs_dim)
+    norm.load_state_dict(
+      {
+        k.removeprefix("obs_normalizer."): v
+        for k, v in sd.items()
+        if k.startswith("obs_normalizer.")
+      }
+    )
+  lstm = torch.nn.LSTM(int(w_ih.shape[1]), hidden, layers)
+  lstm.load_state_dict(
+    {k.removeprefix("rnn.rnn."): v for k, v in sd.items() if k.startswith("rnn.rnn.")}
+  )
+  rnn_norm = torch.nn.Identity()
+  if "rnn_norm.weight" in sd:
+    rnn_norm = torch.nn.LayerNorm(hidden)
+    rnn_norm.load_state_dict(
+      {"weight": sd["rnn_norm.weight"], "bias": sd["rnn_norm.bias"]}
+    )
+  mlp_sd = {k.removeprefix("mlp."): v for k, v in sd.items() if k.startswith("mlp.")}
+  # The MLP's output: the mean, or the mean and std (state-dependent std).
+  arch = ox._build_architecture(agent, {f"mlp.{k}": v for k, v in mlp_sd.items()})
+  mlp = MLP(
+    input_dim=hidden,
+    output_dim=arch["actor_output_dim"],
+    hidden_dims=arch["hidden_dims"],
+    activation=arch["activation"],
+  )
+  mlp.load_state_dict(mlp_sd)
+  if arch["state_dependent_std"]:
+    mlp = torch.nn.Sequential(
+      mlp,
+      HeteroscedasticGaussianDistribution(
+        arch["actor_output_dim"][1]
+      ).as_deterministic_output_module(),
+    )
+  return RecurrentActor(norm, embed, lstm, rnn_norm, mlp).to(device).eval()
+
+
 def _load_actor(checkpoint: Path, device) -> torch.nn.Module:
   """Normalizer + actor MLP (the distribution's mean) from an rsl_rl
-  checkpoint and its run's params/agent.yaml."""
+  checkpoint and its run's params/agent.yaml; SAPG's LSTM actor as a
+  RecurrentActor."""
   from rsl_rl.modules import (
     MLP,
     EmpiricalNormalization,
@@ -211,8 +324,11 @@ def _load_actor(checkpoint: Path, device) -> torch.nn.Module:
   from wuji_mjlab.rl import onnx_export as ox
 
   ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
-  sd = ox._resolve_export_state_dict(ckpt)
   agent = ox._load_yaml(str(checkpoint.parent / "params" / "agent.yaml"))
+  raw = ckpt.get("actor_state_dict") if isinstance(ckpt, dict) else None
+  if isinstance(raw, dict) and any(k.startswith("rnn.") for k in raw):
+    return _load_recurrent_actor(raw, agent, device)
+  sd = ox._resolve_export_state_dict(ckpt)
   arch = ox._build_architecture(agent, sd)
   norm_sd = ox._extract_normalizer_state_dict(sd)
   norm = torch.nn.Identity()

@@ -59,6 +59,15 @@ def load_policy(name: str, args: dict[str, str]):
   return getattr(importlib.import_module(module), attr)(**args)
 
 
+def _plain_command_metrics(env) -> None:
+  """The commands' metrics written during the rollout (inference mode) as
+  normal tensors: the next batch's reset, outside it, fills them in place."""
+  for term in env.command_manager._terms.values():
+    for k, v in term.metrics.items():
+      if v.is_inference():
+        term.metrics[k] = v.clone()
+
+
 def evaluate(
   policy,
   object_name: str,
@@ -107,6 +116,7 @@ def evaluate(
             obs, _ = env.reset(env_ids=done)
             policy.reset(done)
       batch = tracker.results()
+      _plain_command_metrics(env)
       records += batch[: total - b * num_envs]
   finally:
     env.close()
