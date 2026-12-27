@@ -255,6 +255,21 @@ REWARD_WEIGHTS = {
   "pickup_success": 50.0,  # task="pickup": once, on success
   "finger_hyperextension": -5.0,  # per rad below FINGER_FLEX_MIN, summed
 }
+# Reward groups for the multi-critic (train_stages.py --value-groups; rl/sapg.py):
+# {preset: {group: term regex}}, a term in the first group it matches. "e2e":
+# the stages of the e2e reward (pick-up, goal grasp, object pose, press) and
+# the rest (penalties), so the press and the object pose are not drowned by
+# the large, early-earned wrist and finger terms.
+VALUE_GROUPS = {
+  "e2e": {
+    "pickup": r"reach_distance|desired_contact|lift|grasp_bonus|table_height"
+    r"|object_push|pickup_success",
+    "grasp": r"wrist_position|wrist_orientation|grasp_tip|grasp_joint",
+    "pose": r"object_position|object_orientation|goal_bonus",
+    "press": r"press",
+    "other": r".*",
+  },
+}
 # Finger hyperextension: the flexion joints (fingers 2-5: MCP, PIP, DIP;
 # the thumb's joints 3-4) may bend back to -1.05 rad in the model; their
 # targets stop at FINGER_FLEX_MIN and angles past it are charged. The goal

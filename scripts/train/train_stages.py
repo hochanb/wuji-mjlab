@@ -73,6 +73,7 @@ from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import TASK as E2E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import (
   E2E_UR5E_TASKS,
+  VALUE_GROUPS,
   build_e2e_ur5e_pickup_stage_env_cfg,
   build_e2e_ur5e_pregrasp_stage_env_cfg,
   build_e2e_ur5e_stage_env_cfg,
@@ -205,6 +206,7 @@ def _train(
         num_blocks=sapg["num_blocks"],
         rank=rank,
         world_size=int(os.environ.get("WORLD_SIZE", "1")),
+        reward_groups=sapg.get("value_groups"),
       )
     else:
       wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
@@ -319,6 +321,14 @@ def main() -> None:
     "followers 0.0025, 0.005, 0.0075",
   )
   parser.add_argument(
+    "--value-groups",
+    default=None,
+    choices=sorted(VALUE_GROUPS),
+    help="multi-critic (rl/sapg.py): one critic output per reward group of "
+    "this preset (e2e_ur5e.VALUE_GROUPS), each group's advantages normalized "
+    "on their own; SAPG only",
+  )
+  parser.add_argument(
     "--init-from",
     default=None,
     help="checkpoint of another training (e.g. table_to_align or "
@@ -336,6 +346,8 @@ def main() -> None:
     raise SystemExit("--lstm: with SAPG only (--sapg M, M > 0)")
   if args.lstm is None:
     args.lstm = args.sapg > 0
+  if args.value_groups and args.sapg <= 0:
+    raise SystemExit("--value-groups: with SAPG only (--sapg M, M > 0)")
   env_overrides = [o for o in overrides if o.startswith("env.")]
   agent_overrides = [o for o in overrides if o.startswith("agent.")]
   if len(env_overrides) + len(agent_overrides) != len(overrides):
@@ -398,6 +410,7 @@ def main() -> None:
       "env_overrides": env_overrides,
       "sapg": args.sapg,
       "lstm": args.lstm,
+      "value_groups": args.value_groups,
       "init_from": args.init_from,
     },
   )
@@ -410,6 +423,8 @@ def main() -> None:
       "entropy_step": args.sapg_entropy_step,
       "recurrent": args.lstm,
     }
+    if args.value_groups:
+      sapg["value_groups"] = dict(VALUE_GROUPS[args.value_groups])
     n_gpus = len(gpu_ids) if gpu_ids else 1
     if args.sapg % n_gpus:
       raise SystemExit(f"SAPG: {args.sapg} blocks are not a multiple of {n_gpus} GPUs")

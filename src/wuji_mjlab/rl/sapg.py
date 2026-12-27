@@ -42,6 +42,15 @@ networks plus its block vector, the same on every GPU), and the
 per-mini-batch gradient all-reduce adds it up. No transition data crosses
 GPUs.
 
+Multi-critic (``value_groups``, off by default): the reward terms split into
+groups (e.g. pick-up, goal grasp, object pose, press, the rest), the critic
+gives one value per group, GAE runs per group and each group's advantages
+are normalized on their own before they are summed, so a group with a small
+reward (the press) is not drowned by a large one (the wrist terms); a
+group's normalizing std is floored at ``adv_floor`` x the std of the summed
+advantages (no group is blown up more than 1/adv_floor times beyond plain
+PPO). The relabelled leader data does the same with one-step returns.
+
 The block index of every env reaches the models as an observation group,
 ``sapg_block``, added by ``SAPGVecEnvWrapper``; ``leader_only`` sets it to 0
 everywhere (evaluation, play).
@@ -51,6 +60,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 import torch
 import torch.nn as nn
@@ -77,11 +87,16 @@ def sapg_train_cfg(
   adaptive_lr: bool = False,
   bounds_coef: float = 0.0,
   reward_scale: float = 1.0,
+  value_groups: dict[str, str] | None = None,
+  adv_floor: float = 0.1,
 ) -> dict:
   """Turn an rsl_rl train cfg dict (``asdict`` of the runner cfg) into SAPG:
   the algorithm and the block-conditioned actor and critic (``recurrent``:
-  an LSTM actor of ``rnn_hidden_dim``). For evaluation, build the same models
-  and wrap the env with ``leader_only=True``."""
+  an LSTM actor of ``rnn_hidden_dim``). ``value_groups`` ({group: reward
+  term regex}, in order, a term in the first group it matches): one critic
+  output per group (see ``SAPG``; the env wrapper needs the same groups).
+  For evaluation, build the same models and wrap the env with
+  ``leader_only=True``."""
   alg = train_cfg["algorithm"]
   alg["class_name"] = "wuji_mjlab.rl.sapg:SAPG"
   alg["sapg_num_blocks"] = num_blocks
@@ -90,6 +105,10 @@ def sapg_train_cfg(
   alg["sapg_adaptive_lr"] = adaptive_lr
   alg["sapg_bounds_coef"] = bounds_coef
   alg["sapg_reward_scale"] = reward_scale
+  if value_groups:
+    alg["sapg_value_groups"] = list(value_groups)
+    alg["sapg_adv_floor"] = adv_floor
+    train_cfg["critic"]["sapg_value_heads"] = len(value_groups)
   for key in ("actor", "critic"):
     cfg = train_cfg[key]
     for k in ("rnn_type", "rnn_hidden_dim", "rnn_num_layers", "cnn_cfg"):
@@ -120,8 +139,24 @@ def block_ids(
   return rank * local + torch.arange(num_envs) // (num_envs // local)
 
 
+def reward_group_matrix(term_names: list[str], groups: dict[str, str]) -> torch.Tensor:
+  """[terms, groups] one-hot: each reward term in the first group whose regex
+  it matches (every term must match one)."""
+  m = torch.zeros(len(term_names), len(groups))
+  for i, name in enumerate(term_names):
+    hit = next(
+      (j for j, rx in enumerate(groups.values()) if re.fullmatch(rx, name)), None
+    )
+    if hit is None:
+      raise ValueError(f"reward term '{name}' is in no value group {groups}")
+    m[i, hit] = 1.0
+  return m
+
+
 class SAPGVecEnvWrapper(RslRlVecEnvWrapper):
-  """Adds each env's block index as the ``sapg_block`` observation group."""
+  """Adds each env's block index as the ``sapg_block`` observation group;
+  with ``reward_groups`` ({group: term regex}) also the step reward split by
+  group, ``extras["reward_groups"]`` [N, groups] (summing to the reward)."""
 
   def __init__(
     self,
@@ -131,12 +166,20 @@ class SAPGVecEnvWrapper(RslRlVecEnvWrapper):
     rank: int = 0,
     world_size: int = 1,
     leader_only: bool = False,
+    reward_groups: dict[str, str] | None = None,
   ):
     super().__init__(env, clip_actions=clip_actions)
     ids = block_ids(self.num_envs, num_blocks, rank, world_size)
     if leader_only:
       ids = torch.zeros_like(ids)
     self._blocks = ids.to(self.unwrapped.device, torch.float32).unsqueeze(-1)
+    self._group_matrix = None
+    if reward_groups:
+      rm = self.unwrapped.reward_manager
+      self._group_matrix = reward_group_matrix(rm.active_terms, reward_groups).to(
+        self.unwrapped.device
+      )
+      self._group_scale = self.unwrapped.step_dt if rm._scale_by_dt else 1.0
 
   def _add(self, obs: TensorDict) -> TensorDict:
     obs[BLOCK_KEY] = self._blocks
@@ -151,6 +194,11 @@ class SAPGVecEnvWrapper(RslRlVecEnvWrapper):
 
   def step(self, actions: torch.Tensor):
     obs, rew, dones, extras = super().step(actions)
+    if self._group_matrix is not None:
+      # The reward manager's per-term step values (weighted, before the dt
+      # scale; NaN zeroed as in the summed reward).
+      terms = self.unwrapped.reward_manager._step_reward
+      extras["reward_groups"] = (terms @ self._group_matrix) * self._group_scale
     return self._add(obs), rew, dones, extras
 
 
@@ -176,8 +224,11 @@ class SAPGMLPModel(MLPModel):
     sapg_num_blocks: int = 1,
     sapg_embed_dim: int = 32,
     sapg_block_std: bool = False,
+    sapg_value_heads: int = 1,
   ) -> None:
     self._embed_dim = sapg_embed_dim
+    if sapg_value_heads > 1:  # the critic: one value per reward group
+      output_dim = sapg_value_heads
     std_cfg = dict(distribution_cfg or {})
     super().__init__(
       obs,
@@ -377,6 +428,8 @@ class SAPG(PPO):
     sapg_adaptive_lr: bool = False,
     sapg_bounds_coef: float = 0.0,
     sapg_reward_scale: float = 1.0,
+    sapg_value_groups: list[str] | None = None,
+    sapg_adv_floor: float = 0.1,
     **kwargs,
   ) -> None:
     super().__init__(actor, critic, storage, **kwargs)
@@ -389,14 +442,82 @@ class SAPG(PPO):
     self.bounds_coef = float(sapg_bounds_coef)
     self.reward_scale = float(sapg_reward_scale)
     self._last_obs: TensorDict | None = None
+    # Multi-critic (``sapg_value_groups``): one value per reward group, GAE
+    # per group, each group's advantages normalized on their own (std floored
+    # at ``sapg_adv_floor`` x the std of their sum), summed, normalized again.
+    # A group whose reward was 0 at every step of the rollout (e.g. the press
+    # before its gate first opens) is left out: its advantages would be the
+    # critic's errors only. The storage's values / returns keep the sums (the
+    # time-out bootstrap, logging).
+    self.value_groups = list(sapg_value_groups or [])
+    self.heads = max(1, len(self.value_groups))
+    self.adv_floor = float(sapg_adv_floor)
+    self._h_rew = self._h_val = self._h_ret = None
+    self._head_values: torch.Tensor | None = None
+    self._head_adv_std: torch.Tensor | None = None
+    self._h_active: torch.Tensor | None = None  # [heads] any reward this rollout
 
   # -- rollout --------------------------------------------------------------
+  def act(self, obs: TensorDict) -> torch.Tensor:
+    actions = super().act(obs)
+    if self.heads > 1:
+      self._head_values = self.transition.values  # [N, heads]
+      self.transition.values = self._head_values.sum(-1, keepdim=True)
+    return actions
+
   def process_env_step(self, obs, rewards, dones, extras) -> None:
+    if self.heads > 1:
+      g = extras["reward_groups"].to(self.device) * self.reward_scale
+      active = (g != 0.0).any(0)
+      self._h_active = active if self._h_active is None else self._h_active | active
+      if "time_outs" in extras:
+        g = g + self.gamma * self._head_values * extras["time_outs"].unsqueeze(1).to(
+          self.device
+        )
+      if self._h_rew is None:
+        shape = (self.storage.num_transitions_per_env, g.shape[0], self.heads)
+        self._h_rew = torch.zeros(shape, device=self.device)
+        self._h_val = torch.zeros(shape, device=self.device)
+        self._h_ret = torch.zeros(shape, device=self.device)
+      s = self.storage.step
+      self._h_rew[s] = g
+      self._h_val[s] = self._head_values
     super().process_env_step(obs, rewards * self.reward_scale, dones, extras)
 
   def compute_returns(self, obs: TensorDict) -> None:
-    super().compute_returns(obs)
     self._last_obs = obs
+    if self.heads <= 1:
+      super().compute_returns(obs)
+      return
+    st = self.storage
+    last = self.critic(obs).detach()  # [N, heads]
+    steps = st.num_transitions_per_env
+    adv = torch.zeros_like(last)
+    for t in reversed(range(steps)):
+      nxt = last if t == steps - 1 else self._h_val[t + 1]
+      live = 1.0 - st.dones[t].float()
+      delta = self._h_rew[t] + live * self.gamma * nxt - self._h_val[t]
+      adv = delta + live * self.gamma * self.lam * adv
+      self._h_ret[t] = adv + self._h_val[t]
+    st.returns = self._h_ret.sum(-1, keepdim=True)
+    st.advantages = self._combine(self._h_ret - self._h_val, None, log=True)
+
+  def _combine(
+    self, head_adv: torch.Tensor, mask: torch.Tensor | None, log: bool = False
+  ) -> torch.Tensor:
+    """[T, N, heads] advantages -> [T, N, 1]: each group normalized by its
+    own std (floored, see __init__), the groups without reward this rollout
+    left out, summed, normalized; statistics over the envs in ``mask`` (all if
+    None)."""
+    sel = (head_adv if mask is None else head_adv[:, mask]).reshape(-1, self.heads)
+    mean, std, total = sel.mean(0), sel.std(0), sel.sum(-1).std()
+    if log:  # each group's share of the summed advantages' spread
+      self._head_adv_std = std / total.clamp_min(1e-8)
+    std = torch.maximum(std, self.adv_floor * total)
+    keep = self._h_active.float()
+    out = ((head_adv - mean) / (std + 1e-8) * keep).sum(-1, keepdim=True)
+    ref = out if mask is None else out[:, mask]
+    return (out - ref.mean()) / (ref.std() + 1e-8)
 
   def _initial_hidden(self) -> HiddenState:
     """The actor's hidden state at the rollout's first step, [L, N, H]."""
@@ -420,8 +541,8 @@ class SAPG(PPO):
       0.0 if self.num_blocks <= 1 else min(1.0, self.off_ratio / (self.num_blocks - 1))
     )
     mask = followers & (torch.rand(n, device=self.device) < p)
-    lead_values = torch.zeros(t, n, 1, device=self.device)
-    next_values = torch.zeros(t, n, 1, device=self.device)
+    lead_values = torch.zeros(t, n, self.heads, device=self.device)
+    next_values = torch.zeros(t, n, self.heads, device=self.device)
     cols = mask.nonzero().squeeze(-1)
     if cols.numel():
       o = obs[:, cols]
@@ -429,8 +550,13 @@ class SAPG(PPO):
       lead_values[:, cols] = self.critic(_as_leader(o))
       next_values[:, cols] = self.critic(_as_leader(nxt))
     not_done = 1.0 - st.dones.float()
-    returns = st.rewards + self.gamma * not_done * next_values
+    rewards = st.rewards if self.heads == 1 else self._h_rew
+    returns = rewards + self.gamma * not_done * next_values
     adv = returns - lead_values
+    if self.heads > 1:
+      if mask.sum() > 1:
+        return mask, lead_values, returns, self._combine(adv, mask)
+      return mask, lead_values, returns, torch.zeros(t, n, 1, device=self.device)
     sel = adv[:, mask]
     if sel.numel() > 1:
       adv = (adv - sel.mean()) / (sel.std() + 1e-8)
@@ -441,10 +567,12 @@ class SAPG(PPO):
     surr = torch.max(
       -adv * ratio, -adv * ratio.clamp(1.0 - self.clip_param, 1.0 + self.clip_param)
     )
-    value_err = (values - returns).pow(2).squeeze(-1)
+    # Summed over the value heads (one without multi-critic).
+    value_err = (values - returns).pow(2)
     if self.use_clipped_value_loss:
       vc = old_values + (values - old_values).clamp(-self.clip_param, self.clip_param)
-      value_err = torch.max(value_err, (vc - returns).pow(2).squeeze(-1))
+      value_err = torch.max(value_err, (vc - returns).pow(2))
+    value_err = value_err.sum(-1)
     return surr, value_err, ratio
 
   def _bounds(self, mean: torch.Tensor) -> torch.Tensor:
@@ -477,6 +605,9 @@ class SAPG(PPO):
     hidden0 = self._initial_hidden()
     old_mean, old_std = st.distribution_params
     dones = st.dones.view(t, n)
+    # Value targets: per head with multi-critic.
+    old_values = st.values if self.heads == 1 else self._h_val
+    value_returns = st.returns if self.heads == 1 else self._h_ret
 
     ent_coef_block = self.entropy_coef + self.entropy_step * torch.arange(
       self.num_blocks, device=self.device, dtype=torch.float32
@@ -526,8 +657,8 @@ class SAPG(PPO):
           st.actions_log_prob[:, cols].squeeze(-1),
           adv,
           values,
-          st.values[:, cols],
-          st.returns[:, cols],
+          old_values[:, cols],
+          value_returns[:, cols],
         )
         b_loss = self._bounds(mean)
         ent = ent_coef_block[blocks[:, cols]] * entropy
@@ -598,6 +729,12 @@ class SAPG(PPO):
         flush=True,
       )
     out.update(self._block_rewards(blocks))
+    if self.heads > 1:
+      for j, name in enumerate(self.value_groups):
+        out[f"mc_{name}_adv_share"] = float(self._head_adv_std[j])
+        out[f"mc_{name}_step_reward"] = float(self._h_rew[..., j].mean())
+        out[f"mc_{name}_active"] = float(self._h_active[j])
+      self._h_active = None
     self.storage.clear()
     return out
 
