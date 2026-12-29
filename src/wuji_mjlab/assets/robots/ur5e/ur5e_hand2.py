@@ -12,6 +12,13 @@ calibration jig (a visual of the rig) is left out. Either hand (``side``,
 "left" by default): the left one's mount sits on the flange as the right's
 does (wuji-description's l_mount), the hand mirrored across that plane.
 
+Options (all off by default, which is the model the benchmark and the runs
+before them use): ``glove`` puts the WUJI Hand 2.2 with its glove on the arm
+instead (``wuji_hand2_2.hand2_2_model``, as upstream wuji-mjlab v2026.12.25
+loads it); ``upstream_dynamics`` gives the older hand that model's joint
+armature, damping and dry friction and the firmware torque limits (the
+glove model has them already).
+
 The arm's default pose is ``UR5E_HOME`` (keyframe ``home``, all hand joints 0).
 A table (a box from the floor, geom ``table``) stands under the hand there,
 clear of the arm's base.
@@ -32,6 +39,14 @@ from wuji_mjlab.assets.robots.wuji_hand2.hand2_model import (
   get_hand2_model_spec,
 )
 from wuji_mjlab.assets.robots.wuji_hand2.wuji_hand2_cfg import wuji_hand2_xml_path
+from wuji_mjlab.assets.robots.wuji_hand2_2.description import (
+  apply_hand2_torque_limits,
+  hand2_firmware_torque_limits,
+)
+from wuji_mjlab.assets.robots.wuji_hand2_2.hand2_2_model import (
+  get_hand2_2_spec,
+  hand2_2_joint_dynamics,
+)
 
 UR5E_XML = Path(__file__).parent / "ur5e.xml"
 UR5E_ARM_JOINTS = (
@@ -104,21 +119,42 @@ def _check_side(side: str) -> None:
     raise ValueError(f"hand side {side!r} not in {HAND2_SIDES}")
 
 
-def _hand_spec(side: str = DEFAULT_SIDE) -> mujoco.MjSpec:
+def _hand_spec(
+  side: str = DEFAULT_SIDE, glove: bool = False, upstream_dynamics: bool = False
+) -> mujoco.MjSpec:
   from wuji_mjlab.grasp_synth.synth import _get_spec
 
   _check_side(side)
+  if glove:
+    return get_hand2_2_spec(side)
   spec = get_hand2_model_spec(partial(_get_spec, wuji_hand2_xml_path(side)))
   spec.delete(spec.geom("jig_table_visual"))  # the calibration jig is not on the arm
+  if upstream_dynamics:
+    apply_hand2_torque_limits(spec, hand2_firmware_torque_limits(side))
+    for name, (armature, damping, frictionloss) in hand2_2_joint_dynamics(side).items():
+      joint = spec.joint(name)
+      joint.armature, joint.frictionloss = armature, frictionloss
+      coef = np.array(joint.damping, float)  # [linear, higher order terms]
+      coef[0] = damping
+      joint.damping = coef
   return spec
 
 
-def palm_in_flange(side: str = DEFAULT_SIDE) -> tuple[np.ndarray, np.ndarray]:
+def _mount_in_hand(spec: mujoco.MjSpec, side: str) -> tuple[np.ndarray, np.ndarray]:
+  """The mount's pose in the palm frame, from a WUJI Hand 2.2 spec."""
+  mount = spec.body(f"{side}_mount")
+  return np.asarray(mount.pos, float), np.asarray(mount.quat, float)
+
+
+def palm_in_flange(
+  side: str = DEFAULT_SIDE, mount: tuple | None = None
+) -> tuple[np.ndarray, np.ndarray]:
   """The hand asset's frame (the right hand's palm) in the UR5e flange
   (attachment_site) frame: the mount face on the flange, flipped about x so
-  that the mount's -z (towards the palm) is the flange's +z."""
+  that the mount's -z (towards the palm) is the flange's +z. ``mount``: the
+  mount's (pos, quat) in the asset frame (default the older hand's)."""
   _check_side(side)
-  mount_pos, mount_q = HAND2_MOUNT_IN_ASSET[side]
+  mount_pos, mount_q = mount if mount is not None else HAND2_MOUNT_IN_ASSET[side]
   mount_q = np.asarray(mount_q, float)
   mount_q /= np.linalg.norm(mount_q)
   mount_q_inv = mount_q * np.array([1.0, -1.0, -1.0, -1.0])
@@ -146,10 +182,37 @@ def _flange_as_prism(ur: mujoco.MjSpec, sides: int = 16) -> None:
       g.meshname = name
 
 
-def get_ur5e_hand2_spec(table: bool = True, side: str = DEFAULT_SIDE) -> mujoco.MjSpec:
+def _rebase_arm_at_home(ur: mujoco.MjSpec) -> None:
+  """Make UR5E_HOME the arm's reference pose (joint ``ref``) with the same
+  kinematics: each arm link's frame is the one it has at home (turned about
+  its joint axis through the joint's anchor). The model's initial state
+  (qpos0, where a simulation starts before the reset events) then has the
+  arm at home above the table instead of lying in it, which took 47-70
+  contacts and up to ~370 constraints per world."""
+  for name, angle in zip(UR5E_ARM_JOINTS, UR5E_HOME, strict=True):
+    joint = ur.joint(name)
+    body = joint.parent
+    axis = np.asarray(joint.axis, float)
+    axis /= np.linalg.norm(axis)
+    turn = np.concatenate(([math.cos(angle / 2)], math.sin(angle / 2) * axis))
+    anchor = np.asarray(joint.pos, float)
+    q = np.asarray(body.quat, float)
+    q /= np.linalg.norm(q)
+    body.pos = np.asarray(body.pos, float) + _rotate(anchor - _rotate(anchor, turn), q)
+    body.quat = _qmul(q, turn)
+    joint.ref = float(joint.ref) + angle
+
+
+def get_ur5e_hand2_spec(
+  table: bool = True,
+  side: str = DEFAULT_SIDE,
+  glove: bool = False,
+  upstream_dynamics: bool = False,
+) -> mujoco.MjSpec:
   """UR5e with the Wuji Hand 2 (``side``) on its flange (hand names prefixed
   ``hand/``), keyframe ``home`` = ``UR5E_HOME`` with the hand at 0, and
-  (``table``) the table under the hand."""
+  (``table``) the table under the hand; ``glove``, ``upstream_dynamics``: see
+  the module docstring."""
   ur = mujoco.MjSpec.from_file(str(UR5E_XML))
   # Mesh bytes in the spec, so the meshes load wherever the spec is attached
   # (mjlab's scene, the mocap wrapper) and not only next to ur5e.xml.
@@ -172,18 +235,20 @@ def get_ur5e_hand2_spec(table: bool = True, side: str = DEFAULT_SIDE) -> mujoco.
       friction=[1.0, 0.005, 0.002],
     )
   _flange_as_prism(ur)
+  _rebase_arm_at_home(ur)
   for key in list(ur.keys):  # Menagerie's arm-only keyframe; ``home`` below
     ur.delete(key)
   site = ur.site("attachment_site")
   site_q = np.asarray(site.quat, float)
   site_q /= np.linalg.norm(site_q)
-  pos, quat = palm_in_flange(side)
+  hand = _hand_spec(side, glove, upstream_dynamics)
+  pos, quat = palm_in_flange(side, _mount_in_hand(hand, side) if glove else None)
   frame = ur.body("wrist_3_link").add_frame(
     name="hand_mount",
     pos=np.asarray(site.pos, float) + _rotate(pos, site_q),
     quat=_qmul(site_q, quat),
   )
-  ur.attach(_hand_spec(side), frame=frame, prefix=HAND_PREFIX)
+  ur.attach(hand, frame=frame, prefix=HAND_PREFIX)
   model = ur.compile()
   qpos = np.zeros(model.nq)
   for name, value in zip(UR5E_ARM_JOINTS, UR5E_HOME, strict=True):
@@ -196,18 +261,28 @@ def get_ur5e_hand2_spec(table: bool = True, side: str = DEFAULT_SIDE) -> mujoco.
   return ur
 
 
-def _entity_spec(table: bool = True, side: str = DEFAULT_SIDE) -> mujoco.MjSpec:
-  spec = get_ur5e_hand2_spec(table=table, side=side)
+def _entity_spec(
+  table: bool = True,
+  side: str = DEFAULT_SIDE,
+  glove: bool = False,
+  upstream_dynamics: bool = False,
+) -> mujoco.MjSpec:
+  spec = get_ur5e_hand2_spec(table, side, glove, upstream_dynamics)
   for key in list(spec.keys):  # the entity's init state is its keyframe
     spec.delete(key)
   return spec
 
 
-def get_ur5e_hand2_cfg(table: bool = True, side: str = DEFAULT_SIDE):
+def get_ur5e_hand2_cfg(
+  table: bool = True,
+  side: str = DEFAULT_SIDE,
+  glove: bool = False,
+  upstream_dynamics: bool = False,
+):
   """mjlab EntityCfg of the UR5e with the Wuji Hand 2 (and ``table``): fixed
   base (mjlab wraps it in a mocap body), starting at ``UR5E_HOME`` with the
   hand open (all hand joints 0); the arm and hand keep their XML position
-  actuators."""
+  actuators. ``glove``, ``upstream_dynamics``: see the module docstring."""
   from mjlab.actuator import XmlActuatorCfg
   from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 
@@ -219,7 +294,7 @@ def get_ur5e_hand2_cfg(table: bool = True, side: str = DEFAULT_SIDE):
       },
       joint_vel={".*": 0.0},
     ),
-    spec_fn=partial(_entity_spec, table, side),
+    spec_fn=partial(_entity_spec, table, side, glove, upstream_dynamics),
     articulation=EntityArticulationInfoCfg(
       actuators=(XmlActuatorCfg(target_names_expr=(".*",)),),
       soft_joint_pos_limit_factor=0.95,

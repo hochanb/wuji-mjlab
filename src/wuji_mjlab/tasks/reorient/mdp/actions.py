@@ -223,7 +223,10 @@ class JointPositionDeltaAction(JointPositionAction):
   """Joint targets moved by the action each step: target_t = clamp(
   target_{t-1} + clip(a, -1, 1) * delta_scale) within the soft limits. A zero
   action holds the last target (a grasp keeps its squeeze). Each episode
-  starts at the pose the reset left (plus ``squeeze``), held for the warmup."""
+  starts at the pose the reset left (plus ``squeeze``), held for the warmup.
+  With ``ema_alpha`` the joints are sent an exponential moving average of the
+  targets instead (sent_t = a * target_t + (1 - a) * sent_{t-1}), as
+  upstream wuji-mjlab smooths its hand targets."""
 
   cfg: "JointPositionDeltaActionCfg"
 
@@ -251,6 +254,7 @@ class JointPositionDeltaAction(JointPositionAction):
       self._delta[hits] = value
     self._target = default.clone()
     self._processed_actions.copy_(default)
+    self._ema_alpha = cfg.ema_alpha
     self._squeeze = torch.zeros(len(self._target_names), device=self.device)
     for pattern, value in (cfg.squeeze or {}).items():
       hits = [i for i, n in enumerate(self._target_names) if re.fullmatch(pattern, n)]
@@ -265,7 +269,12 @@ class JointPositionDeltaAction(JointPositionAction):
     moved = torch.clamp(self._target + step, self._lower_limits, self._upper_limits)
     # In place: observations hold these tensors.
     self._target.copy_(torch.where(in_warmup, self._target, moved))
-    self._processed_actions.copy_(self._target)
+    if self._ema_alpha is None:
+      self._processed_actions.copy_(self._target)
+    else:
+      a = self._ema_alpha
+      smoothed = a * self._target + (1.0 - a) * self._processed_actions
+      self._processed_actions.copy_(torch.where(in_warmup, self._target, smoothed))
 
   @property
   def processed_action(self) -> torch.Tensor:
@@ -295,6 +304,8 @@ class JointPositionDeltaActionCfg(JointPositionActionCfg):
   # {joint regex: rad} added to the reset pose for the starting target, e.g.
   # to grip what the reset put in the hand instead of just touching it.
   squeeze: dict[str, float] | None = None
+  # Smoothing of the sent targets (None: the targets themselves).
+  ema_alpha: float | None = None
 
   def build(self, env) -> JointPositionDeltaAction:
     return JointPositionDeltaAction(self, env)

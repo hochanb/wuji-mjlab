@@ -1709,10 +1709,12 @@ def randomize_physics(
   hand_actuators: tuple[str, ...],
   hand_geoms: str = r".*_col(lision)?$",
   ranges: dict[str, tuple[float, float]] | None = None,
+  log_uniform: tuple[str, ...] = (),
 ) -> None:
   """Draw the PHYSICS_PARAMS per env (uniform in ``ranges``, default
-  PHYSICS_RANGES; a parameter whose range is (1, 1) or (0, 0) stays nominal)
-  and write them into the model; the draws are kept for physics_params."""
+  PHYSICS_RANGES, or log-uniform for the ``log_uniform`` ones; a parameter
+  whose range is (1, 1) or (0, 0) stays nominal) and write them into the
+  model; the draws are kept for physics_params."""
   env_ids = resolve_env_ids(env, env_ids).long()
   if env_ids.numel() == 0:
     return
@@ -1725,6 +1727,9 @@ def randomize_physics(
 
   def draw(key: str, shape=(1,)) -> torch.Tensor:
     lo, hi = r[key]
+    if key in log_uniform:
+      u = torch.empty(n, *shape, device=dev).uniform_(math.log(lo), math.log(hi))
+      return u.exp()
     return torch.empty(n, *shape, device=dev).uniform_(float(lo), float(hi))
 
   def grid(ids: torch.Tensor):

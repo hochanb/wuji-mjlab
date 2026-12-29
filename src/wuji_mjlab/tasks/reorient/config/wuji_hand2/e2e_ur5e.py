@@ -48,6 +48,9 @@ from wuji_mjlab.assets.robots.ur5e.ur5e_hand2 import (
   UR5E_TABLE_SIZE,
   get_ur5e_hand2_cfg,
 )
+from wuji_mjlab.assets.robots.wuji_hand2_2.hand2_2_model import (
+  hand2_2_finger_cover_bodies,
+)
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
   _JOINT_REWARD_PARAMS,
   _WARMUP_SQUEEZE,
@@ -55,6 +58,7 @@ from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
 from wuji_mjlab.tasks.reorient.e2e import goal_sequence as gseq
 from wuji_mjlab.tasks.reorient.e2e import mdp as emdp
 from wuji_mjlab.tasks.reorient.e2e import simtoolreal_rewards as strr
+from wuji_mjlab.tasks.reorient.e2e import upstream_dr as updr
 from wuji_mjlab.tasks.reorient.grasp_stage import mdp as gmdp
 from wuji_mjlab.tasks.reorient.mdp.actions import JointPositionDeltaActionCfg
 
@@ -173,15 +177,19 @@ ARM_LINKS = (
 )
 
 
-def finger_links(side: str) -> tuple[str, ...]:
-  return tuple(f"{side}_finger{f}_link{k}" for f in range(1, 6) for k in range(1, 5))
+def finger_links(side: str, glove: bool = False) -> tuple[str, ...]:
+  """The finger links of the ``side`` hand (``glove``: and the glove's
+  finger covers, bodies of their own)."""
+  links = tuple(f"{side}_finger{f}_link{k}" for f in range(1, 6) for k in range(1, 5))
+  return (*links, *hand2_2_finger_cover_bodies(side)) if glove else links
 
 
-def hand_bodies(side: str) -> tuple[str, ...]:
-  """The palm, finger links and fingertip pads (which collide on their own
-  bodies, ``*_tip_sensor``) of the ``side`` hand."""
+def hand_bodies(side: str, glove: bool = False) -> tuple[str, ...]:
+  """The palm, finger links (and covers) and fingertip pads (which collide on
+  their own bodies, ``*_tip_sensor``) of the ``side`` hand; the glove's palm
+  covers collide as one hull on the palm."""
   tips = tuple(f"{side}_finger{f}_tip_sensor" for f in range(1, 6))
-  return (f"{side}_palm_link", *finger_links(side), *tips)
+  return (f"{side}_palm_link", *finger_links(side, glove), *tips)
 
 
 def _full(bodies: tuple[str, ...]) -> tuple[str, ...]:
@@ -308,6 +316,113 @@ GRASP_REWARDS = (
 GRASP_OBSERVATIONS = ("wrist_target", "tip_error", "joint_goal")
 
 
+# Upstream wuji-mjlab (v2026.12.25) settings for the WUJI Hand 2 (its
+# reorient task): 200 Hz physics under the 50 Hz control with its solver
+# iterations and impratio; the finger targets smoothed (EMA) and a stronger
+# action-rate penalty; its hand randomization: friction, actuator gains
+# (log-uniform), armature, encoder bias, contact softness of the glove covers
+# and the fingertip pads, capsule sizes, contact-surface jitter.
+SIM_TIMESTEP = 0.005
+SIM_DECIMATION = 4
+SOLVER_ITERATIONS = 24
+SOLVER_LS_ITERATIONS = 36
+SOLVER_IMPRATIO = 8.0
+FINGER_EMA_ALPHA = 0.3
+ACTION_RATE_WEIGHT = -0.05
+HAND_PHYSICS_RANGES = {
+  "hand_friction": (0.55, 1.45),
+  "hand_kp": (0.75, 1.5),
+  "hand_kd": (0.5, 2.0),
+}
+HAND_LOG_UNIFORM = ("hand_kp", "hand_kd")
+HAND_ARMATURE_RANGE = (0.75, 1.3)
+HAND_ENCODER_BIAS = (-0.01, 0.01)  # rad
+HAND_CAPSULE_SIZE_RANGE = (0.97, 1.03)
+HAND_SURFACE_JITTER = 0.0005  # m
+# Geoms (entity names): the glove's soft covers (finger links 1-3, the palm
+# hull), the fingertip pads, the link capsules.
+GLOVE_COVER_GEOMS = (r".*_finger[1-5]_link[1-3]_cover_col", r".*_palm_cover_hull_col")
+FINGER_PAD_GEOMS = (r".*_finger[1-5]_tip_sensor_col",)
+HAND_CAPSULE_GEOMS = (r".*_finger[1-5]_link[1-3]_col",)
+
+
+def _hand_randomization(glove: bool) -> dict[str, EventTermCfg]:
+  """Upstream's hand randomization beyond the ``physics`` event (which draws
+  the friction and the gains, HAND_PHYSICS_RANGES): at startup, but the
+  surface jitter also at every reset."""
+  fingers = (r".*_finger\d_joint\d",)
+  soft = {
+    "solref_timeconst_range": (1.0, 2.0),
+    "solref_dampratio_range": (0.8, 1.2),
+    "solimp_dmin_range": (0.5, 1.0),
+  }
+  jitter = (*GLOVE_COVER_GEOMS, *FINGER_PAD_GEOMS) if glove else FINGER_PAD_GEOMS
+  events = {
+    "hand_armature": EventTermCfg(
+      func=mdp.dr.dof_armature,
+      mode="startup",
+      params={
+        "asset_cfg": SceneEntityCfg("robot", joint_names=fingers),
+        "operation": "scale",
+        "ranges": HAND_ARMATURE_RANGE,
+      },
+    ),
+    "hand_encoder_bias": EventTermCfg(
+      func=mdp.dr.encoder_bias,
+      mode="startup",
+      params={
+        "asset_cfg": SceneEntityCfg("robot", joint_names=fingers),
+        "bias_range": HAND_ENCODER_BIAS,
+      },
+    ),
+    "hand_capsule_size": EventTermCfg(
+      func=updr.randomize_geom_size_uniform,
+      mode="startup",
+      params={
+        "asset_cfg": SceneEntityCfg("robot", geom_names=HAND_CAPSULE_GEOMS),
+        "scale_range": HAND_CAPSULE_SIZE_RANGE,
+      },
+    ),
+    "contact_params_finger_pad": EventTermCfg(
+      func=updr.randomize_contact_params,
+      mode="startup",
+      params={
+        "robot_cfg": SceneEntityCfg("robot", geom_names=FINGER_PAD_GEOMS),
+        "solimp_width_range": (1.0, 2.0),
+        **soft,
+      },
+    ),
+    "contact_surface_jitter_startup": EventTermCfg(
+      func=updr.randomize_geom_pos_uniform,
+      mode="startup",
+      params={
+        "asset_cfg": SceneEntityCfg("robot", geom_names=jitter),
+        "max_offset": HAND_SURFACE_JITTER,
+      },
+    ),
+    "contact_surface_jitter_reset": EventTermCfg(
+      func=updr.randomize_geom_pos_uniform,
+      mode="reset",
+      params={
+        "asset_cfg": SceneEntityCfg("robot", geom_names=jitter),
+        "max_offset": HAND_SURFACE_JITTER,
+      },
+    ),
+  }
+  if glove:
+    # A 2-5 mm soft zone on the covers (upstream's "soft rubber").
+    events["contact_params_soft_rubber"] = EventTermCfg(
+      func=updr.randomize_contact_params,
+      mode="startup",
+      params={
+        "robot_cfg": SceneEntityCfg("robot", geom_names=GLOVE_COVER_GEOMS),
+        "solimp_width_range": (2.0, 5.0),
+        **soft,
+      },
+    )
+  return events
+
+
 def build_e2e_ur5e_env_cfg(
   object_name: str = "stapler_pd",
   num_envs: int = 4096,
@@ -319,6 +434,7 @@ def build_e2e_ur5e_env_cfg(
   reward: str = "gated",
   hand: str = DEFAULT_HAND,
   goal_sequence: bool = False,
+  glove: bool = False,
 ) -> ManagerBasedRlEnvCfg:
   """The env for ``object_name``: starting grasps ``init_grasps`` (grasp
   set folders; default INIT_GRASPS) and the goal grasp set ``goal_grasp``
@@ -337,7 +453,10 @@ def build_e2e_ur5e_env_cfg(
   curriculum and the critic's trackers; _use_simtoolreal_rewards; its own
   goal sequence). ``goal_sequence`` (task="align", gated rewards): up to
   gseq.MAX_GOALS goals per episode, the next drawn once the object has held
-  the current one (e2e.goal_sequence; _use_goal_sequence)."""
+  the current one (e2e.goal_sequence; _use_goal_sequence). ``glove``: the
+  WUJI Hand 2.2 with its glove on the arm (upstream wuji-mjlab's model,
+  wuji_hand2_2) instead of the older hand; either has upstream's joint
+  dynamics and torque limits and the hand randomization above."""
   if task not in ("full", "pickup", "align"):
     raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup', 'align')")
   if reward not in ("gated", "simtoolreal"):
@@ -385,7 +504,10 @@ def build_e2e_ur5e_env_cfg(
     "joint_goal": ObservationTermCfg(func=emdp.joint_goal, params=goal),
   }
   policy = {
-    "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel, noise=noisy(0.005)),
+    # As the encoders read them (with their randomized bias).
+    "joint_pos": ObservationTermCfg(
+      func=mdp.joint_pos_rel, params={"biased": True}, noise=noisy(0.005)
+    ),
     "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel, noise=noisy(0.05)),
     "object_pose": ObservationTermCfg(
       func=emdp.object_pose_b, params=goal, noise=noisy(0.005)
@@ -412,6 +534,7 @@ def build_e2e_ur5e_env_cfg(
   }
   critic = {
     **{k: replace(t, noise=None) for k, t in policy.items()},
+    "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel),
     **privileged,
     "hand_object_contacts": ObservationTermCfg(
       func=emdp.contact_found, params={"sensor_name": "finger_object"}
@@ -438,6 +561,7 @@ def build_e2e_ur5e_env_cfg(
       actuator_names=(r".*_finger\d_joint\d",),
       delta_scale=FINGER_DELTA,
       squeeze=_WARMUP_SQUEEZE,
+      ema_alpha=FINGER_EMA_ALPHA,
       target_limits={FINGER_FLEX_JOINTS: (FINGER_FLEX_MIN, float("inf"))},
     ),
   }
@@ -480,9 +604,15 @@ def build_e2e_ur5e_env_cfg(
         "arm_actuators": (r"shoulder_.*", "elbow", r"wrist_\d"),
         "hand_actuators": (r".*_finger\d_joint\d_actuator",),
         # The articulation's ranges per category (VARIANT_RANGES).
-        "ranges": {**emdp.PHYSICS_RANGES, **VARIANT_RANGES[object_name]["physics"]},
+        "ranges": {
+          **emdp.PHYSICS_RANGES,
+          **HAND_PHYSICS_RANGES,
+          **VARIANT_RANGES[object_name]["physics"],
+        },
+        "log_uniform": HAND_LOG_UNIFORM,
       },
     ),
+    **_hand_randomization(glove),
     # Puts the robot (its mocap root, and the table on it) at the env origin.
     "reset_base": EventTermCfg(
       func=mdp.reset_root_state_uniform,
@@ -638,7 +768,7 @@ def build_e2e_ur5e_env_cfg(
       weight=w["finger_hyperextension"],
       params={"joint_names": FINGER_FLEX_JOINTS, "limit": FINGER_FLEX_MIN},
     ),
-    "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.01),
+    "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=ACTION_RATE_WEIGHT),
   }
 
   table = ContactMatch(mode="geom", pattern="table", entity="robot")
@@ -663,7 +793,7 @@ def build_e2e_ur5e_env_cfg(
     # object with the table (the grasped latch waits for none).
     ContactSensorCfg(
       name="finger_object",
-      primary=ContactMatch(mode="body", pattern=_full(hand_bodies(side))),
+      primary=ContactMatch(mode="body", pattern=_full(hand_bodies(side, glove))),
       secondary=obj,
       fields=("found",),
     ),
@@ -677,7 +807,7 @@ def build_e2e_ur5e_env_cfg(
     ),
     ContactSensorCfg(
       name="hand_self",
-      primary=ContactMatch(mode="body", pattern=_full(finger_links(side))),
+      primary=ContactMatch(mode="body", pattern=_full(finger_links(side, glove))),
       # The whole hand (the palm's subtree): finger-finger and finger-palm.
       secondary=ContactMatch(mode="subtree", pattern=_full((f"{side}_palm_link",))[0]),
       fields=("found",),
@@ -757,7 +887,7 @@ def build_e2e_ur5e_env_cfg(
   if goal_sequence:
     _use_goal_sequence(rewards, events, terminations, observations, curriculum)
 
-  robot = get_ur5e_hand2_cfg(table=True, side=side)
+  robot = get_ur5e_hand2_cfg(table=True, side=side, glove=glove, upstream_dynamics=True)
   robot.init_state.joint_pos = {
     k: v for k, v in robot.init_state.joint_pos.items() if "finger" not in k
   } | _HAND_DEFAULT
@@ -794,10 +924,10 @@ def build_e2e_ur5e_env_cfg(
       nconmax=64,
       njmax=256,
       mujoco=MujocoCfg(
-        timestep=0.01,  # the grasp stage's stepping (0.01 s x 2 per action)
-        iterations=10,
-        ls_iterations=20,
-        impratio=10,
+        timestep=SIM_TIMESTEP,
+        iterations=SOLVER_ITERATIONS,
+        ls_iterations=SOLVER_LS_ITERATIONS,
+        impratio=SOLVER_IMPRATIO,
         cone="elliptic",
         # Box-box pairs through MuJoCo's box_box primitive: mujoco_warp 3.11's
         # convex (multiccd) box-box kernel reads out of bounds once the
@@ -805,7 +935,7 @@ def build_e2e_ur5e_env_cfg(
         disableflags=("nativeccd",),
       ),
     ),
-    decimation=2,  # 50 Hz
+    decimation=SIM_DECIMATION,  # 50 Hz
     episode_length_s=10.0,
   )
 
@@ -891,10 +1021,10 @@ def build_e2e_ur5e_stage_env_cfg(
   """The env for one stage of a grasp-stage training file (scripts/train/
   train_stages.py --task e2e_ur5e): its object (a compound in OBJECTS), its
   initial grasp sets as the starting grasps, its goal grasp set. The wrist
-  and glove options of the grasp stage do not apply (the arm carries the
-  bare hand)."""
-  if wrist or glove:
-    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  option of the grasp stage does not apply (the arm carries the hand);
+  ``glove``: the WUJI Hand 2.2 with its glove (build_e2e_ur5e_env_cfg)."""
+  if wrist:
+    raise ValueError("e2e ur5e: --wrist does not apply")
   stage = training.stages[stage_index]
   (obj,) = stage.objects
   if obj.kind != "compound":
@@ -908,6 +1038,7 @@ def build_e2e_ur5e_stage_env_cfg(
     init_grasps=tuple(str(f) for f in stage.init_set_folders[obj.name]),
     goal_grasp=str(goals[0]),
     hand=training.hand,
+    glove=glove,
   )
 
 
@@ -921,11 +1052,11 @@ def build_e2e_ur5e_pickup_stage_env_cfg(
   """The pick-up-only env for one stage of a training file (train_stages.py
   --task e2e_ur5e_pickup): the stage's object from a pre-grasp start; its
   grasp sets are not used."""
-  if wrist or glove:
-    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  if wrist:
+    raise ValueError("e2e ur5e: --wrist does not apply")
   (obj,) = training.stages[stage_index].objects
   return build_e2e_ur5e_env_cfg(
-    obj.compound, play=play, task="pickup", hand=training.hand
+    obj.compound, play=play, task="pickup", hand=training.hand, glove=glove
   )
 
 
@@ -940,8 +1071,8 @@ def build_e2e_ur5e_pregrasp_stage_env_cfg(
   goal pose and the press) for one stage of a training file (train_stages.py
   --task e2e_ur5e_pregrasp): its object and goal grasp set; its initial
   grasp sets are not used."""
-  if wrist or glove:
-    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  if wrist:
+    raise ValueError("e2e ur5e: --wrist does not apply")
   stage = training.stages[stage_index]
   (obj,) = stage.objects
   goals = stage.goal_set_folders[obj.name]
@@ -953,6 +1084,7 @@ def build_e2e_ur5e_pregrasp_stage_env_cfg(
     goal_grasp=str(goals[0]),
     start="pregrasp",
     hand=training.hand,
+    glove=glove,
   )
 
 
@@ -969,8 +1101,8 @@ def build_e2e_ur5e_align_stage_env_cfg(
   in any grasp and bring it to its goal pose (task="align"), then to the
   next goals (up to gseq.MAX_GOALS; SimToolReal's rewards run their own
   sequence); the goal grasp set only picks reachable goals."""
-  if wrist or glove:
-    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  if wrist:
+    raise ValueError("e2e ur5e: --wrist does not apply")
   stage = training.stages[stage_index]
   (obj,) = stage.objects
   goals = stage.goal_set_folders[obj.name]
@@ -984,6 +1116,7 @@ def build_e2e_ur5e_align_stage_env_cfg(
     reward=reward,
     hand=training.hand,
     goal_sequence=reward == "gated",
+    glove=glove,
   )
 
 

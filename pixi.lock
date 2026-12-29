@@ -159,6 +159,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/d0/c0/7101d3b7215edcdc90c45da544961fd8ed2d6448f77577460fa75a8443f7/cryptography-48.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/d2/39/e7eaf1799466a4aef85b6a4fe7bd175ad2b1c6345066aa33f1f58d4b18d0/asttokens-3.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d2/ae/0ee92b33087a33632f37a635e11e1d99d429d3d323329675a6022312aac2/websockets-16.0-cp311-cp311-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/d3/b1/07df7b3b7e8906be994f442c95f2f7e5c49e9e3ed0f8c32d40c82631ac2d/wuji_hand2_2_description-2026.12.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d4/8d/5e43d9584b3b3591a6f9b68f755a4da879a59712981ef5ad2a0ac1379f7a/bcrypt-5.0.0-cp39-abi3-manylinux_2_34_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/d5/0c/043d5e551459da400957a1395e0febbf771446ff34291afcbe3d8be2a279/fsspec-2026.4.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d6/2b/021dcd2dd50c3c71b7959d7368526da384a295c162fb4863f36057973f78/onnx-1.21.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -424,6 +425,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/d0/c0/7101d3b7215edcdc90c45da544961fd8ed2d6448f77577460fa75a8443f7/cryptography-48.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/d2/39/e7eaf1799466a4aef85b6a4fe7bd175ad2b1c6345066aa33f1f58d4b18d0/asttokens-3.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d2/ae/0ee92b33087a33632f37a635e11e1d99d429d3d323329675a6022312aac2/websockets-16.0-cp311-cp311-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/d3/b1/07df7b3b7e8906be994f442c95f2f7e5c49e9e3ed0f8c32d40c82631ac2d/wuji_hand2_2_description-2026.12.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d4/8d/5e43d9584b3b3591a6f9b68f755a4da879a59712981ef5ad2a0ac1379f7a/bcrypt-5.0.0-cp39-abi3-manylinux_2_34_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/d5/0c/043d5e551459da400957a1395e0febbf771446ff34291afcbe3d8be2a279/fsspec-2026.4.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d6/2b/021dcd2dd50c3c71b7959d7368526da384a295c162fb4863f36057973f78/onnx-1.21.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -2363,28 +2365,28 @@ packages:
   - opencv-python>=3.0 ; extra == 'other'
   - matplotlib>=3.0 ; extra == 'other'
   - moviepy>=1.0.0 ; extra == 'other'
-  - moviepy>=1.0.0 ; extra == 'testing'
-  - swig==4.* ; extra == 'testing'
   - lz4>=3.1.0 ; extra == 'testing'
-  - pygame==2.1.0 ; extra == 'testing'
   - mujoco-py>=2.1,<2.2 ; extra == 'testing'
-  - mujoco==2.2 ; extra == 'testing'
   - opencv-python>=3.0 ; extra == 'testing'
-  - box2d-py==2.3.5 ; extra == 'testing'
-  - imageio>=2.14.1 ; extra == 'testing'
+  - moviepy>=1.0.0 ; extra == 'testing'
+  - pygame==2.1.0 ; extra == 'testing'
   - matplotlib>=3.0 ; extra == 'testing'
+  - swig==4.* ; extra == 'testing'
+  - imageio>=2.14.1 ; extra == 'testing'
+  - mujoco==2.2 ; extra == 'testing'
+  - box2d-py==2.3.5 ; extra == 'testing'
   - pytest==7.0.1 ; extra == 'testing'
-  - moviepy>=1.0.0 ; extra == 'all'
-  - swig==4.* ; extra == 'all'
-  - box2d-py==2.3.5 ; extra == 'all'
   - lz4>=3.1.0 ; extra == 'all'
-  - pygame==2.1.0 ; extra == 'all'
   - mujoco-py>=2.1,<2.2 ; extra == 'all'
   - ale-py~=0.8.0 ; extra == 'all'
-  - mujoco==2.2 ; extra == 'all'
   - opencv-python>=3.0 ; extra == 'all'
-  - imageio>=2.14.1 ; extra == 'all'
+  - moviepy>=1.0.0 ; extra == 'all'
+  - pygame==2.1.0 ; extra == 'all'
   - matplotlib>=3.0 ; extra == 'all'
+  - swig==4.* ; extra == 'all'
+  - imageio>=2.14.1 ; extra == 'all'
+  - mujoco==2.2 ; extra == 'all'
+  - box2d-py==2.3.5 ; extra == 'all'
   - pytest==7.0.1 ; extra == 'all'
   requires_python: '>=3.6'
 - pypi: https://files.pythonhosted.org/packages/ab/ca/cf62e0aa93ee89067983b8f087a6591b851bf41f3ed7e9fb85e3f77a4fc6/wuji_sdk-2026.7.2-cp311-cp311-manylinux_2_34_x86_64.whl
@@ -2673,6 +2675,11 @@ packages:
   name: websockets
   version: '16.0'
   sha256: 08d7af67b64d29823fed316505a89b86705f2b7981c07848fb5e3ea3020c1abe
+  requires_python: '>=3.10'
+- pypi: https://files.pythonhosted.org/packages/d3/b1/07df7b3b7e8906be994f442c95f2f7e5c49e9e3ed0f8c32d40c82631ac2d/wuji_hand2_2_description-2026.12.21-py3-none-any.whl
+  name: wuji-hand2-2-description
+  version: 2026.12.21
+  sha256: c8acd228d623ce08035d2428f5c2acef73f0e101e7ed4f3035201527ebad6b66
   requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/d4/8d/5e43d9584b3b3591a6f9b68f755a4da879a59712981ef5ad2a0ac1379f7a/bcrypt-5.0.0-cp39-abi3-manylinux_2_34_x86_64.whl
   name: bcrypt

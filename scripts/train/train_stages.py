@@ -285,7 +285,8 @@ def main() -> None:
     "--glove",
     action="store_true",
     help="put the glove covers on the hand (soft covers on hard links; "
-    "default: bare hand)",
+    "default: bare hand); on the e2e ur5e tasks: the WUJI Hand 2.2 with its "
+    "glove (upstream wuji-mjlab's model) instead of the older hand",
   )
   parser.add_argument(
     "--process-per-stage",
