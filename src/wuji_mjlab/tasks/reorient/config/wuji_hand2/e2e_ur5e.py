@@ -18,10 +18,12 @@ gated by that; the press gated by all of it; table contacts charged.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.terminations import nan_detection
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
@@ -32,10 +34,12 @@ from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.tasks.velocity import mdp
 from mjlab.terrains import TerrainEntityCfg
+from mjlab.utils.noise import UniformNoiseCfg as Unoise
 from mjlab.viewer import ViewerConfig
 
 from wuji_mjlab.assets.objects.inhand_object.compound_objects import (
   ARTICULATIONS,
+  VARIANT_RANGES,
   get_compound_object_cfg,
 )
 from wuji_mjlab.assets.robots.ur5e.ur5e_hand2 import (
@@ -48,13 +52,19 @@ from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
   _JOINT_REWARD_PARAMS,
   _WARMUP_SQUEEZE,
 )
+from wuji_mjlab.tasks.reorient.e2e import goal_sequence as gseq
 from wuji_mjlab.tasks.reorient.e2e import mdp as emdp
+from wuji_mjlab.tasks.reorient.e2e import simtoolreal_rewards as strr
 from wuji_mjlab.tasks.reorient.grasp_stage import mdp as gmdp
 from wuji_mjlab.tasks.reorient.mdp.actions import JointPositionDeltaActionCfg
 
 TASK = "WujiHand2_E2E_UR5e_50Hz"
 EXPERIMENT_NAME = "wuji_e2e_ur5e_hand2"
 OBJECTS = ("stapler_pd", "spray_pd", "cutter_pd", "tong_pd", "syringe_pd")
+# The hand (a training file's ``hand``) -> its side on the arm; the left by
+# default. Grasp sets are per hand (GOAL_GRASPS, INIT_GRASPS).
+HAND_SIDES = {"wuji_hand2_left": "left", "wuji_hand2_right": "right"}
+DEFAULT_HAND = "wuji_hand2_left"
 
 TABLE_TOP = UR5E_TABLE_POS[2] + UR5E_TABLE_SIZE[2]  # 0.20 m
 # The middle half of the table (each side half the table's), base frame.
@@ -80,14 +90,21 @@ WRIST_CAGE = (
 _OBJECTS_DIR = (
   Path(__file__).resolve().parents[4] / "assets" / "grasp_stage" / "objects"
 )
-# Starting grasps per object (Dexonomy sets, not in git).
+# Starting grasps per hand and object (start="held"; Dexonomy sets, not in
+# git; none yet for the left hand's stapler, spray and cutter).
 INIT_GRASPS = {
-  "stapler_pd": _OBJECTS_DIR / "stapler" / "grasps" / "stapler_dex_3k" / "all",
-  "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "spray_pd_dex_3k_trig" / "all",
-  "cutter_pd": _OBJECTS_DIR / "cutter_pd" / "grasps" / "cutter_pd_dex_3k" / "all",
-  # No Dexonomy sets yet: their goal grasps.
-  "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze",
-  "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press",
+  "wuji_hand2_right": {
+    "stapler_pd": _OBJECTS_DIR / "stapler" / "grasps" / "stapler_dex_3k" / "all",
+    "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "spray_pd_dex_3k_trig" / "all",
+    "cutter_pd": _OBJECTS_DIR / "cutter_pd" / "grasps" / "cutter_pd_dex_3k" / "all",
+    # No Dexonomy sets yet: their goal grasps.
+    "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze",
+    "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press",
+  },
+  "wuji_hand2_left": {
+    "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze_left",
+    "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press_left",
+  },
 }
 # Pre-grasp starts (start="pregrasp"): the object on the table over the goal
 # range's x, y; the palm facing it within 45 deg of straight down, its grasp
@@ -128,12 +145,21 @@ ARM_JOINTS = (
   "wrist_2_joint",
   "wrist_3_joint",
 )
+_GOAL_SETS = {
+  "stapler_pd": "goal_regrasp",
+  "spray_pd": "goal_trigger",
+  "cutter_pd": "goal_slider",
+  "tong_pd": "goal_squeeze",
+  "syringe_pd": "goal_press",
+}
+# Goal grasps per hand and object (the left's: grasps/<set>_left).
 GOAL_GRASPS = {
-  "stapler_pd": _OBJECTS_DIR / "stapler_pd" / "grasps" / "goal_regrasp",
-  "spray_pd": _OBJECTS_DIR / "spray_pd" / "grasps" / "goal_trigger",
-  "cutter_pd": _OBJECTS_DIR / "cutter_pd" / "grasps" / "goal_slider",
-  "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze",
-  "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press",
+  "wuji_hand2_right": {
+    o: _OBJECTS_DIR / o / "grasps" / s for o, s in _GOAL_SETS.items()
+  },
+  "wuji_hand2_left": {
+    o: _OBJECTS_DIR / o / "grasps" / f"{s}_left" for o, s in _GOAL_SETS.items()
+  },
 }
 # Table contacts: the arm links may not touch it (penalty, episode ends);
 # the hand may rest on it up to HAND_TABLE_FREE_FORCE, is charged per newton
@@ -145,12 +171,17 @@ ARM_LINKS = (
   "wrist_1_link",
   "wrist_2_link",
 )
-FINGER_LINKS = tuple(
-  f"right_finger{f}_link{k}" for f in range(1, 6) for k in range(1, 5)
-)
-# The fingertip pads collide on their own bodies (``*_tip_sensor``).
-FINGER_TIPS = tuple(f"right_finger{f}_tip_sensor" for f in range(1, 6))
-HAND_BODIES = ("right_palm_link", *FINGER_LINKS, *FINGER_TIPS)
+
+
+def finger_links(side: str) -> tuple[str, ...]:
+  return tuple(f"{side}_finger{f}_link{k}" for f in range(1, 6) for k in range(1, 5))
+
+
+def hand_bodies(side: str) -> tuple[str, ...]:
+  """The palm, finger links and fingertip pads (which collide on their own
+  bodies, ``*_tip_sensor``) of the ``side`` hand."""
+  tips = tuple(f"{side}_finger{f}_tip_sensor" for f in range(1, 6))
+  return (f"{side}_palm_link", *finger_links(side), *tips)
 
 
 def _full(bodies: tuple[str, ...]) -> tuple[str, ...]:
@@ -249,6 +280,17 @@ GOAL_OBSERVATIONS = (
   "tip_error",
   "joint_goal",
 )
+# task="align": the goal grasp and press terms and the goal grasp's
+# observations it leaves out (the object's goal pose stays). Its checkpoints
+# load into the other tasks by observation term name (rl/obs_remap.py).
+GRASP_REWARDS = (
+  "wrist_position",
+  "wrist_orientation",
+  "grasp_tip",
+  "grasp_joint",
+  "press",
+)
+GRASP_OBSERVATIONS = ("wrist_target", "tip_error", "joint_goal")
 
 
 def build_e2e_ur5e_env_cfg(
@@ -259,23 +301,47 @@ def build_e2e_ur5e_env_cfg(
   goal_grasp: str | None = None,
   start: str = "held",
   task: str = "full",
+  reward: str = "gated",
+  hand: str = DEFAULT_HAND,
+  goal_sequence: bool = False,
 ) -> ManagerBasedRlEnvCfg:
   """The env for ``object_name``: starting grasps ``init_grasps`` (grasp
   set folders; default INIT_GRASPS) and the goal grasp set ``goal_grasp``
-  (default GOAL_GRASPS). ``start``: "held" (the arm at home holding the
+  (default GOAL_GRASPS of ``hand``: "wuji_hand2_left" or "wuji_hand2_right",
+  HAND_SIDES; the arm carries that hand). ``start``: "held" (the arm at home holding the
   object) or "pregrasp" (the object on the table, the hand placed near it by
   IK, PREGRASP). ``task``: "full" (goal grasp, goal pose, press) or
   "pickup" (pick the object up only, from a pre-grasp start: the pick-up
   rewards and penalties; success once it has stayed grasped for
-  PICKUP_HOLD_STEPS)."""
-  if task not in ("full", "pickup"):
-    raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup')")
-  if task == "pickup":
+  PICKUP_HOLD_STEPS) or "align" (from a pre-grasp start, pick the object up
+  in any grasp and bring it to its goal pose: no goal grasp, no press, the
+  goal grasp's observations left out; the goal grasp only picks the goals
+  the arm reaches). ``reward``: "gated" (the staged, gated rewards below)
+  or "simtoolreal" (align only: SimToolReal's progress rewards,
+  e2e.simtoolreal_rewards, with its success, delta goals, tolerance
+  curriculum and the critic's trackers; _use_simtoolreal_rewards; its own
+  goal sequence). ``goal_sequence`` (task="align", gated rewards): up to
+  gseq.MAX_GOALS goals per episode, the next drawn once the object has held
+  the current one (e2e.goal_sequence; _use_goal_sequence)."""
+  if task not in ("full", "pickup", "align"):
+    raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup', 'align')")
+  if reward not in ("gated", "simtoolreal"):
+    raise ValueError(f"e2e ur5e: reward {reward!r} not in ('gated', 'simtoolreal')")
+  if reward == "simtoolreal" and task != "align":
+    raise ValueError("e2e ur5e: the simtoolreal rewards are for task='align'")
+  if goal_sequence and (task != "align" or reward != "gated"):
+    raise ValueError("e2e ur5e: goal_sequence is for task='align' (gated rewards)")
+  if task in ("pickup", "align"):
     start = "pregrasp"
   if start not in ("held", "pregrasp"):
     raise ValueError(f"e2e ur5e: start {start!r} not in ('held', 'pregrasp')")
   if object_name not in OBJECTS:
     raise ValueError(f"e2e ur5e: object {object_name!r} not in {OBJECTS}")
+  if hand not in HAND_SIDES:
+    raise ValueError(f"e2e ur5e: hand {hand!r} not in {tuple(HAND_SIDES)}")
+  side = HAND_SIDES[hand]
+  if start == "held" and not init_grasps and object_name not in INIT_GRASPS[hand]:
+    raise ValueError(f"e2e ur5e: no starting grasps of {hand} for {object_name}")
   joints = ARTICULATIONS[object_name]
   articulation = {
     "joint_names": "|".join(f"cube_{j.name}_joint" for j in joints),
@@ -284,13 +350,16 @@ def build_e2e_ur5e_env_cfg(
   }
   goal = {"command_name": "object_goal"}
 
-  policy = {
-    "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel),
-    "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel),
-    "object_pose": ObservationTermCfg(func=emdp.object_pose_b, params=goal),
-    "object_joint_pos": ObservationTermCfg(
-      func=gmdp.articulation_joint_pos, params=articulation
-    ),
+  # Observations. policy: what a deployed robot has (proprioception, the
+  # tracked object pose and part boxes, the goal and what follows from them),
+  # noisy unless play; privileged: simulator-only (the randomized physics,
+  # the object's exact articulation state and velocity, the hand-object
+  # distances and grasp latch), the teacher actor's extra input; critic:
+  # both, noise-free, and the hand-object contacts (asymmetric).
+  def noisy(n: float) -> Unoise:
+    return Unoise(n_min=-n, n_max=n)
+
+  goal_terms = {
     "goal_pose": ObservationTermCfg(
       func=mdp.generated_commands, params={"command_name": "object_goal"}
     ),
@@ -299,15 +368,44 @@ def build_e2e_ur5e_env_cfg(
     "wrist_target": ObservationTermCfg(func=emdp.wrist_target, params=goal),
     "tip_error": ObservationTermCfg(func=emdp.tip_error, params=goal),
     "joint_goal": ObservationTermCfg(func=emdp.joint_goal, params=goal),
+  }
+  policy = {
+    "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel, noise=noisy(0.005)),
+    "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel, noise=noisy(0.05)),
+    "object_pose": ObservationTermCfg(
+      func=emdp.object_pose_b, params=goal, noise=noisy(0.005)
+    ),
+    # The object's big pieces as boxes (base frame), category slots.
+    "object_part_boxes": ObservationTermCfg(
+      func=emdp.object_part_boxes,
+      params={"compound": object_name},
+      noise=noisy(0.003),
+    ),
+    **goal_terms,
+    "actions": ObservationTermCfg(func=mdp.last_action),
+  }
+  privileged = {
+    "physics": ObservationTermCfg(func=emdp.physics_params),
+    "object_joint_pos": ObservationTermCfg(
+      func=gmdp.articulation_joint_pos, params=articulation
+    ),
+    "object_velocity": ObservationTermCfg(func=emdp.object_velocity_b),
     # Pick-up: the grasped latch and the hand keypoints' distances to the
     # object surface (frozen once grasped).
     "grasped": ObservationTermCfg(func=emdp.grasped_flag, params=goal),
     "keypoint_distance": ObservationTermCfg(func=emdp.keypoint_distance, params=goal),
-    "actions": ObservationTermCfg(func=mdp.last_action),
+  }
+  critic = {
+    **{k: replace(t, noise=None) for k, t in policy.items()},
+    **privileged,
+    "hand_object_contacts": ObservationTermCfg(
+      func=emdp.contact_found, params={"sensor_name": "finger_object"}
+    ),
   }
   observations = {
     "policy": ObservationGroupCfg(dict(policy), enable_corruption=not play),
-    "critic": ObservationGroupCfg(dict(policy), enable_corruption=False),
+    "privileged": ObservationGroupCfg(dict(privileged), enable_corruption=False),
+    "critic": ObservationGroupCfg(dict(critic), enable_corruption=False),
   }
 
   # Delta targets: each step moves the last target by action * delta_scale
@@ -334,7 +432,8 @@ def build_e2e_ur5e_env_cfg(
       resampling_time_range=(1.0e9, 1.0e9),  # one goal per episode
       debug_vis=True,
       compound=object_name,
-      grasp_folder=str(goal_grasp or GOAL_GRASPS[object_name]),
+      hand=hand,
+      grasp_folder=str(goal_grasp or GOAL_GRASPS[hand][object_name]),
       goal_range=GOAL_RANGE,
       orientation="cone",  # x axis within 45 deg of the base -x, roll +-60 deg
       cone_deg=45.0,
@@ -356,6 +455,19 @@ def build_e2e_ur5e_env_cfg(
   }
 
   events = {
+    # Object, hand and actuator physics per env (emdp.PHYSICS_PARAMS), the
+    # privileged "physics" observation; ranges via
+    # env.events.physics.params.ranges.<name>=[lo,hi].
+    "physics": EventTermCfg(
+      func=emdp.randomize_physics,
+      mode="startup",
+      params={
+        "arm_actuators": (r"shoulder_.*", "elbow", r"wrist_\d"),
+        "hand_actuators": (r".*_finger\d_joint\d_actuator",),
+        # The articulation's ranges per category (VARIANT_RANGES).
+        "ranges": {**emdp.PHYSICS_RANGES, **VARIANT_RANGES[object_name]["physics"]},
+      },
+    ),
     # Puts the robot (its mocap root, and the table on it) at the env origin.
     "reset_base": EventTermCfg(
       func=mdp.reset_root_state_uniform,
@@ -374,7 +486,12 @@ def build_e2e_ur5e_env_cfg(
     "reset_held": EventTermCfg(
       func=emdp.reset_held_at_home,
       mode="reset",
-      params={"grasp_sets": tuple(init_grasps or (str(INIT_GRASPS[object_name]),))},
+      params={
+        "grasp_sets": tuple(
+          init_grasps or (str(INIT_GRASPS[hand].get(object_name, "")),)
+        ),
+        "hand": hand,
+      },
     )
     if start == "held"
     else EventTermCfg(
@@ -531,7 +648,7 @@ def build_e2e_ur5e_env_cfg(
     # object with the table (the grasped latch waits for none).
     ContactSensorCfg(
       name="finger_object",
-      primary=ContactMatch(mode="body", pattern=_full(HAND_BODIES)),
+      primary=ContactMatch(mode="body", pattern=_full(hand_bodies(side))),
       secondary=obj,
       fields=("found",),
     ),
@@ -545,9 +662,9 @@ def build_e2e_ur5e_env_cfg(
     ),
     ContactSensorCfg(
       name="hand_self",
-      primary=ContactMatch(mode="body", pattern=_full(FINGER_LINKS)),
+      primary=ContactMatch(mode="body", pattern=_full(finger_links(side))),
       # The whole hand (the palm's subtree): finger-finger and finger-palm.
-      secondary=ContactMatch(mode="subtree", pattern=_full(("right_palm_link",))[0]),
+      secondary=ContactMatch(mode="subtree", pattern=_full((f"{side}_palm_link",))[0]),
       fields=("found",),
     ),
     ContactSensorCfg(
@@ -604,7 +721,28 @@ def build_e2e_ur5e_env_cfg(
     )
     commands["object_goal"].debug_vis = False
 
-  robot = get_ur5e_hand2_cfg(table=True)
+  if task == "align":
+    # Any grasp: the object pose pays once grasped, ungated by the goal
+    # grasp's palm pose and fingertips.
+    for k in GRASP_REWARDS:
+      rewards.pop(k)
+    for k in ("object_position", "object_orientation"):
+      rewards[k].params = {
+        k2: v
+        for k2, v in rewards[k].params.items()
+        if k2 not in ("wrist_gated", "wrist_gate_floor", "tip_gated", "tip_wide")
+      }
+    for group in observations.values():
+      for k in GRASP_OBSERVATIONS:
+        group.terms.pop(k, None)
+
+  curriculum = {}
+  if reward == "simtoolreal":
+    _use_simtoolreal_rewards(rewards, events, terminations, observations, curriculum)
+  if goal_sequence:
+    _use_goal_sequence(rewards, events, terminations, observations, curriculum)
+
+  robot = get_ur5e_hand2_cfg(table=True, side=side)
   robot.init_state.joint_pos = {
     k: v for k, v in robot.init_state.joint_pos.items() if "finger" not in k
   } | _HAND_DEFAULT
@@ -626,6 +764,7 @@ def build_e2e_ur5e_env_cfg(
     events=events,
     rewards=rewards,
     terminations=terminations,
+    curriculum=curriculum,
     viewer=ViewerConfig(
       origin_type=ViewerConfig.OriginType.ASSET_BODY,
       entity_name="robot",
@@ -656,6 +795,77 @@ def build_e2e_ur5e_env_cfg(
   )
 
 
+# Kept with the simtoolreal rewards: the table and finger-safety penalties.
+SIMTOOLREAL_KEPT_REWARDS = ("arm_table", "hand_table_force", "finger_hyperextension")
+
+
+def _use_simtoolreal_rewards(
+  rewards, events, terminations, observations, curriculum
+) -> None:
+  """Swap the gated rewards for SimToolReal's (e2e.simtoolreal_rewards):
+  its progress terms and smoothness penalty, an episode end on the last goal
+  or a drop after the lift, the success-tolerance curriculum and the
+  critic's view of the trackers the rewards depend on."""
+  goal = {"command_name": "object_goal"}
+  for k in list(rewards):
+    if k not in SIMTOOLREAL_KEPT_REWARDS:
+      rewards.pop(k)
+  # Weight 1: the terms carry SimToolReal's coefficients.
+  for name in strr.TERMS:
+    rewards[f"str_{name}"] = RewardTermCfg(
+      func=strr.progress_term, weight=1.0, params={**goal, "name": name}
+    )
+  rewards["str_joint_velocity"] = RewardTermCfg(
+    func=strr.joint_velocity_l1, weight=1.0, params=goal
+  )
+  # Off unless set (env.rewards.termination_penalty.weight=100).
+  rewards["termination_penalty"] = RewardTermCfg(
+    func=strr.crash_terminated, weight=0.0, params=goal
+  )
+  events[strr.RESET_EVENT] = EventTermCfg(
+    func=strr.reset_progress,
+    mode="reset",
+    params={**goal, "arm_joints": ARM_JOINTS},
+  )
+  terminations["success"] = TerminationTermCfg(func=strr.success, params=goal)
+  terminations["dropped_after_lift"] = TerminationTermCfg(
+    func=strr.dropped_after_lift, params=goal
+  )
+  curriculum["success_tolerance"] = CurriculumTermCfg(
+    func=strr.tolerance_curriculum, params=goal
+  )
+  critic = observations["critic"].terms
+  for name, func in (
+    ("trackers", strr.critic_trackers),
+    ("keypoints_rel_goal", strr.critic_keypoints_rel_goal),
+    ("velocities", strr.critic_velocities),
+    ("progress", strr.critic_progress),
+  ):
+    critic[f"str_{name}"] = ObservationTermCfg(func=func, params=goal)
+
+
+def _use_goal_sequence(rewards, events, terminations, observations, curriculum) -> None:
+  """A sequence of goals per episode (e2e.goal_sequence): the goal bonus,
+  the counters' reset, an episode end (time-out) on the last goal, the goals
+  reached per episode in the log and the counters in the critic."""
+  goal = {"command_name": "object_goal"}
+  rewards["goal_bonus"] = RewardTermCfg(
+    func=gseq.goal_bonus, weight=gseq.BONUS, params=goal
+  )
+  events[gseq.RESET_EVENT] = EventTermCfg(
+    func=gseq.reset_goal_sequence, mode="reset", params=goal
+  )
+  terminations["all_goals_reached"] = TerminationTermCfg(
+    func=gseq.all_goals_reached, params=goal, time_out=True
+  )
+  curriculum["goals_reached"] = CurriculumTermCfg(
+    func=gseq.goals_reached_log, params=goal
+  )
+  observations["critic"].terms["goal_sequence"] = ObservationTermCfg(
+    func=gseq.critic_goal_sequence, params=goal
+  )
+
+
 def build_e2e_ur5e_stage_env_cfg(
   training,
   stage_index: int,
@@ -682,6 +892,7 @@ def build_e2e_ur5e_stage_env_cfg(
     play=play,
     init_grasps=tuple(str(f) for f in stage.init_set_folders[obj.name]),
     goal_grasp=str(goals[0]),
+    hand=training.hand,
   )
 
 
@@ -698,7 +909,9 @@ def build_e2e_ur5e_pickup_stage_env_cfg(
   if wrist or glove:
     raise ValueError("e2e ur5e: --wrist and --glove do not apply")
   (obj,) = training.stages[stage_index].objects
-  return build_e2e_ur5e_env_cfg(obj.compound, play=play, task="pickup")
+  return build_e2e_ur5e_env_cfg(
+    obj.compound, play=play, task="pickup", hand=training.hand
+  )
 
 
 def build_e2e_ur5e_pregrasp_stage_env_cfg(
@@ -720,5 +933,78 @@ def build_e2e_ur5e_pregrasp_stage_env_cfg(
   if len(goals) != 1:
     raise ValueError(f"e2e ur5e: one goal grasp set per stage, got {len(goals)}")
   return build_e2e_ur5e_env_cfg(
-    obj.compound, play=play, goal_grasp=str(goals[0]), start="pregrasp"
+    obj.compound,
+    play=play,
+    goal_grasp=str(goals[0]),
+    start="pregrasp",
+    hand=training.hand,
   )
+
+
+def build_e2e_ur5e_align_stage_env_cfg(
+  training,
+  stage_index: int,
+  play: bool = False,
+  wrist: bool = False,
+  glove: bool = False,
+  reward: str = "gated",
+) -> ManagerBasedRlEnvCfg:
+  """Table to align for one stage of a training file (train_stages.py
+  --task table_to_align): from a pre-grasp start pick the stage's object up
+  in any grasp and bring it to its goal pose (task="align"), then to the
+  next goals (up to gseq.MAX_GOALS; SimToolReal's rewards run their own
+  sequence); the goal grasp set only picks reachable goals."""
+  if wrist or glove:
+    raise ValueError("e2e ur5e: --wrist and --glove do not apply")
+  stage = training.stages[stage_index]
+  (obj,) = stage.objects
+  goals = stage.goal_set_folders[obj.name]
+  if len(goals) != 1:
+    raise ValueError(f"e2e ur5e: one goal grasp set per stage, got {len(goals)}")
+  return build_e2e_ur5e_env_cfg(
+    obj.compound,
+    play=play,
+    goal_grasp=str(goals[0]),
+    task="align",
+    reward=reward,
+    hand=training.hand,
+    goal_sequence=reward == "gated",
+  )
+
+
+def build_e2e_ur5e_align_simtoolreal_stage_env_cfg(
+  training,
+  stage_index: int,
+  play: bool = False,
+  wrist: bool = False,
+  glove: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Table to align with SimToolReal's rewards (train_stages.py --task
+  table_to_align_simtoolreal)."""
+  return build_e2e_ur5e_align_stage_env_cfg(
+    training, stage_index, play, wrist, glove, reward="simtoolreal"
+  )
+
+
+# The e2e tasks (train_stages.py --task): name -> (stage env builder,
+# experiment name its runs log under).
+E2E_UR5E_TASKS = {
+  # Pre-grasp start -> pick up (any grasp) -> the object's goal pose.
+  "table_to_align": (
+    build_e2e_ur5e_align_stage_env_cfg,
+    "wuji_e2e_ur5e_table_to_align",
+  ),
+  # The same with SimToolReal's rewards (e2e.simtoolreal_rewards).
+  "table_to_align_simtoolreal": (
+    build_e2e_ur5e_align_simtoolreal_stage_env_cfg,
+    "wuji_e2e_ur5e_table_to_align_simtoolreal",
+  ),
+  # Held start (the training file's initial grasps) -> goal grasp -> goal
+  # pose -> press.
+  "grasp_to_actuate": (build_e2e_ur5e_stage_env_cfg, "wuji_e2e_ur5e_grasp_to_actuate"),
+  # Pre-grasp start -> pick up -> goal grasp -> goal pose -> press.
+  "table_to_actuate": (
+    build_e2e_ur5e_pregrasp_stage_env_cfg,
+    "wuji_e2e_ur5e_table_to_actuate",
+  ),
+}

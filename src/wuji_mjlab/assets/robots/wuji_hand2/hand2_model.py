@@ -3,7 +3,12 @@
 """The Wuji Hand 2 as it is used (task independent): the calibration rig it
 is mounted on (mount, jig, wrist tag), its capsule collision model, contact
 parameters, and the actuator gains and force limits measured on the
-hardware, optionally with the glove covers (``glove_covers.yaml``).
+hardware, optionally with the glove covers (``glove_covers.yaml``). Right
+or left hand (``hand2_side``: by the model's palm body); the left one's
+asset (mjcf/left_mjlab.xml, meshes/left) is the right one mirrored across the
+palm's y = 0 plane with every frame's x axis reversed (so frame-local y and z
+keep their meaning), and so are its rig and capsule constants below; its
+gains and force limits are the right hand's (not measured).
 ``get_hand2_model_spec`` builds it; tasks add their simulation options (e.g.
 the reorient task's ``get_hand2_reorient_spec``) and tools (grasp synthesis)
 theirs."""
@@ -24,6 +29,39 @@ HAND2_TAG_POS = (0.0, 0.037408, 0.034737)
 HAND2_TAG_ROT = (0.5, -0.5, -0.5, -0.5)
 HAND2_JIG_POS = (0.0, -0.1062088, 0.0178309)
 HAND2_JIG_ROT = (0.541668573, -0.454527399, 0.454527399, 0.541668573)
+HAND2_MOUNT_IPOS = (-0.00285955798829, -0.00108266456258, -0.0169824080918)
+HAND2_MOUNT_IQUAT = (-0.51751125, -0.18292100, 0.83364234, 0.06133891)
+# Per side, in the palm frame (the left: the right's, mirrored).
+HAND2_RIG = {
+  "right": {
+    "mount_pos": HAND2_MOUNT_POS,
+    "mount_rot": HAND2_MOUNT_ROT,
+    "mount_ipos": HAND2_MOUNT_IPOS,
+    "mount_iquat": HAND2_MOUNT_IQUAT,
+    "tag_pos": HAND2_TAG_POS,
+    "tag_rot": HAND2_TAG_ROT,
+    "jig_pos": HAND2_JIG_POS,
+    "jig_rot": HAND2_JIG_ROT,
+  },
+  "left": {
+    "mount_pos": (0.0030000041, -0.000250110803, 0.0285),
+    "mount_rot": (1.0, 0.0, 0.0, 0.0000081995),
+    "mount_ipos": (0.00285955798829, -0.00108266456258, -0.0169824080918),
+    "mount_iquat": (0.51751125, 0.18292100, 0.83364234, 0.06133891),
+    "tag_pos": (0.0, 0.037408, 0.034737),
+    "tag_rot": (0.5, -0.5, 0.5, 0.5),
+    "jig_pos": (0.0, -0.1062088, 0.0178309),
+    "jig_rot": (0.541668573, -0.454527399, -0.454527399, -0.541668573),
+  },
+}
+# The mount's pose in the hand asset's frame (its MJCF world; the right
+# hand's palm frame is that frame, the left's is turned 180 deg about z):
+# where the hand meets an arm's flange (wuji-description's r_mount / l_mount).
+HAND2_MOUNT_IN_ASSET = {
+  "right": (HAND2_MOUNT_POS, HAND2_MOUNT_ROT),
+  "left": ((-0.0030000041, 0.000250110803, 0.0285), (1.0, 0.0, 0.0, 0.0000081995)),
+}
+HAND2_SIDES = ("right", "left")
 
 HAND2_GEOM_DEFAULTS = {
   "group": 3,
@@ -247,6 +285,82 @@ HAND2_COLLISION_CAPSULES = {
   ),
 }
 
+HAND2_COLLISION_CAPSULES_LEFT = {
+  "left_finger1_link1": (
+    (
+      -0.0001600994,
+      -0.0025818024,
+      -0.001025414,
+      -0.0010229472,
+      0.00022010189,
+      -0.014007877,
+    ),
+    0.008326602,
+  ),
+  "left_finger1_link2": (
+    (
+      -1.549657e-06,
+      -3.15346e-06,
+      -0.03143319,
+      -1.556016e-06,
+      -3.148208e-06,
+      -0.004805587,
+    ),
+    0.00874906,
+  ),
+  "left_finger1_link3": (
+    (
+      5.1675061e-05,
+      -9.0148385e-07,
+      -0.034401508,
+      5.1675061e-05,
+      -9.0148385e-07,
+      -0.00053389498,
+    ),
+    0.008768497,
+  ),
+  "left_finger2_link1": (
+    (0.0, -0.0012000001, -0.00087331082, 0.0, -0.0012000001, -0.01354449),
+    0.009388893,
+  ),
+  "left_finger2_link2": (
+    (-1.43177e-05, 1.68479e-07, -0.003500009, 3.205759e-06, 1.684791e-07, -0.03710302),
+    0.007507256,
+  ),
+  "left_finger2_link3": ((0.0, 0.0, -0.029478312, 0.0, 0.0, 3.4642794e-05), 0.00801817),
+  "left_finger3_link1": (
+    (0.0, -0.0012000001, -0.00087331082, 0.0, -0.0012000001, -0.01354449),
+    0.009388893,
+  ),
+  "left_finger3_link2": (
+    (-1.43177e-05, 1.68479e-07, -0.003500009, 3.205759e-06, 1.684791e-07, -0.03710302),
+    0.007507256,
+  ),
+  "left_finger3_link3": ((0.0, 0.0, -0.029478312, 0.0, 0.0, 3.4642794e-05), 0.00801817),
+  "left_finger4_link1": (
+    (0.0, -0.0012000001, -0.00087331082, 0.0, -0.0012000001, -0.01354449),
+    0.009388893,
+  ),
+  "left_finger4_link2": (
+    (-1.43177e-05, 1.68479e-07, -0.003500009, 3.205759e-06, 1.684791e-07, -0.03710302),
+    0.007507256,
+  ),
+  "left_finger4_link3": ((0.0, 0.0, -0.029478312, 0.0, 0.0, 3.4642794e-05), 0.00801817),
+  "left_finger5_link1": (
+    (0.0, -0.0012000005, -0.00087331082, 0.0, -0.0012000005, -0.01354449),
+    0.009407771,
+  ),
+  "left_finger5_link2": (
+    (2.479326e-08, 9.787299e-07, -0.03333651, 2.479326e-08, 9.787299e-07, -0.003263492),
+    0.007500022,
+  ),
+  "left_finger5_link3": (
+    (0.0, 0.0, -0.02740811, 0.0, 0.0, -3.5562547e-05),
+    0.008049908,
+  ),
+}
+_CAPSULES = {"right": HAND2_COLLISION_CAPSULES, "left": HAND2_COLLISION_CAPSULES_LEFT}
+
 _HAND2_MESH_DIR = wuji_hand2_mesh_dir("right")
 _HAND2_GLOVE_COVERS = Path(__file__).resolve().parent / "glove_covers.yaml"
 HAND2_GLOVE_RGBA = (0.05, 0.05, 0.05, 1.0)
@@ -257,11 +371,27 @@ HAND2_GLOVE_RGBA = (0.05, 0.05, 0.05, 1.0)
 HAND2_GLOVE_SOLIMP = (0.7, 0.95, 0.0035, 0.5, 2.0)
 
 
+def hand2_side(spec: mujoco.MjSpec) -> str:
+  """ "right" or "left": the hand in ``spec`` (by its palm body)."""
+  names = {body.name for body in spec.bodies}
+  sides = [s for s in HAND2_SIDES if f"{s}_palm_link" in names]
+  if len(sides) != 1:
+    raise ValueError(f"Wuji Hand 2 spec: palm bodies of {sides} (want one side)")
+  return sides[0]
+
+
+def _sided(name: str, side: str) -> str:
+  """A right-hand name (``right_...``) for ``side``."""
+  return side + name.removeprefix("right")
+
+
 def apply_hand2_actuator_gains(spec: mujoco.MjSpec) -> mujoco.MjSpec:
-  """Apply the Wuji Hand 2 actuator gains measured on the hardware."""
+  """Apply the Wuji Hand 2 actuator gains measured on the hardware (the
+  right hand's, for either side)."""
+  side = hand2_side(spec)
   actuators = {actuator.name: actuator for actuator in spec.actuators}
   for joint_name, (kp, kv) in HAND2_ACTUATOR_GAINS.items():
-    actuator_name = f"{joint_name}_actuator"
+    actuator_name = f"{_sided(joint_name, side)}_actuator"
     try:
       actuator = actuators[actuator_name]
     except KeyError as exc:
@@ -272,8 +402,10 @@ def apply_hand2_actuator_gains(spec: mujoco.MjSpec) -> mujoco.MjSpec:
 
 def apply_hand2_force_limits(spec: mujoco.MjSpec) -> mujoco.MjSpec:
   """Joint actuator force limits must match actuator limits or they can clip the requested torque before the actuator limit is reached."""
+  side = hand2_side(spec)
   actuators = {actuator.name: actuator for actuator in spec.actuators}
   for joint_name, limit in HAND2_ACTUATOR_FORCE_LIMITS.items():
+    joint_name = _sided(joint_name, side)
     actuator_name = f"{joint_name}_actuator"
     try:
       actuator = actuators[actuator_name]
@@ -288,8 +420,9 @@ def apply_hand2_force_limits(spec: mujoco.MjSpec) -> mujoco.MjSpec:
 
 
 def apply_hand2_collision_overlay(spec: mujoco.MjSpec) -> mujoco.MjSpec:
+  side = hand2_side(spec)
   collision_meshes = {geom.name: geom for geom in spec.geoms}
-  for body_name, (fromto, radius) in HAND2_COLLISION_CAPSULES.items():
+  for body_name, (fromto, radius) in _CAPSULES[side].items():
     geom_name = f"{body_name}_col"
     try:
       collision_mesh = collision_meshes[geom_name]
@@ -315,8 +448,8 @@ def apply_hand2_collision_overlay(spec: mujoco.MjSpec) -> mujoco.MjSpec:
   while spec.excludes:
     spec.delete(spec.excludes[0])
   spec.add_exclude(
-    bodyname1="right_finger1_link2",
-    bodyname2="right_palm_link",
+    bodyname1=f"{side}_finger1_link2",
+    bodyname2=f"{side}_palm_link",
   )
   return spec
 
@@ -360,30 +493,34 @@ def add_frame_axes(
 
 
 def inject_hand2_rig(spec: mujoco.MjSpec) -> mujoco.MjSpec:
-  """Attach the calibration mount, jig, and wrist tag to the hand2 palm."""
+  """Attach the calibration mount, jig, and wrist tag to the hand2 palm
+  (HAND2_RIG of the hand's side)."""
+  side = hand2_side(spec)
+  rig, mount_name = HAND2_RIG[side], f"{side[0]}_mount"
+  mesh_dir = wuji_hand2_mesh_dir(side)
   assets = dict(spec.assets)
-  for mesh_name in ("r_mount", "jig_table"):
+  for mesh_name in (mount_name, "jig_table"):
     filename = f"{mesh_name}.STL"
     spec.add_mesh(name=mesh_name, content_type="model/stl", file=filename)
     asset_key = f"{spec.meshdir}/{filename}" if spec.meshdir else filename
-    assets[asset_key] = (_HAND2_MESH_DIR / filename).read_bytes()
+    assets[asset_key] = (mesh_dir / filename).read_bytes()
   spec.assets = assets
 
-  palm = spec.body("right_palm_link")
+  palm = spec.body(f"{side}_palm_link")
   mount = palm.add_body(
-    name="r_mount",
-    pos=HAND2_MOUNT_POS,
-    quat=HAND2_MOUNT_ROT,
+    name=mount_name,
+    pos=rig["mount_pos"],
+    quat=rig["mount_rot"],
     mass=0.069,
-    ipos=(-0.00285955798829, -0.00108266456258, -0.0169824080918),
-    iquat=(-0.51751125, -0.18292100, 0.83364234, 0.06133891),
+    ipos=rig["mount_ipos"],
+    iquat=rig["mount_iquat"],
     inertia=(2.60409226e-05, 2.50870849e-05, 1.69216352e-05),
     explicitinertial=1,
   )
   mount.add_geom(
-    name="r_mount_visual",
+    name=f"{mount_name}_visual",
     type=mujoco.mjtGeom.mjGEOM_MESH,
-    meshname="r_mount",
+    meshname=mount_name,
     contype=0,
     conaffinity=0,
     group=1,
@@ -394,8 +531,8 @@ def inject_hand2_rig(spec: mujoco.MjSpec) -> mujoco.MjSpec:
     name="jig_table_visual",
     type=mujoco.mjtGeom.mjGEOM_MESH,
     meshname="jig_table",
-    pos=HAND2_JIG_POS,
-    quat=HAND2_JIG_ROT,
+    pos=rig["jig_pos"],
+    quat=rig["jig_rot"],
     contype=0,
     conaffinity=0,
     group=1,
@@ -404,12 +541,12 @@ def inject_hand2_rig(spec: mujoco.MjSpec) -> mujoco.MjSpec:
   )
 
   tag = mount.add_body(
-    name="right_wrist_tag_frame",
-    pos=HAND2_TAG_POS,
-    quat=HAND2_TAG_ROT,
+    name=f"{side}_wrist_tag_frame",
+    pos=rig["tag_pos"],
+    quat=rig["tag_rot"],
   )
   tag.add_site(
-    name="right_wrist_tag",
+    name=f"{side}_wrist_tag",
     type=mujoco.mjtGeom.mjGEOM_BOX,
     size=(0.0252, 0.0252, 0.0006),
     rgba=(1.0, 0.9, 0.0, 0.5),
@@ -434,8 +571,9 @@ def apply_hand2_contact(spec: mujoco.MjSpec) -> mujoco.MjSpec:
       geom.solimp = HAND2_GEOM_DEFAULTS["solimp"]
     if geom.priority == defaults.priority:
       geom.priority = HAND2_GEOM_DEFAULTS["priority"]
+  side = hand2_side(spec)
   for finger in range(1, 6):
-    spec.site(f"right_finger{finger}_tip").group = 4
+    spec.site(f"{side}_finger{finger}_tip").group = 4
   return spec
 
 
@@ -452,7 +590,9 @@ def apply_hand2_glove(spec: mujoco.MjSpec) -> mujoco.MjSpec:
   visual mesh and a collision mesh (``<cover>_col``: soft,
   ``HAND2_GLOVE_SOLIMP``; the rest of the hand's contact parameters via
   ``apply_hand2_contact``), plus the upstream cover contact exclusions. Call after ``apply_hand2_collision_overlay``, which clears the
-  exclusions."""
+  exclusions. Right hand only (the covers are the right glove's)."""
+  if hand2_side(spec) != "right":
+    raise NotImplementedError("Wuji Hand 2 glove covers: right hand only")
   data = hand2_glove_covers()
   assets = dict(spec.assets)
   for name, cover in data["covers"].items():

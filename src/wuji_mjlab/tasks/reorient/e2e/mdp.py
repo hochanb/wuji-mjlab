@@ -12,6 +12,7 @@ it, turned 180 deg about z).
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,7 @@ import torch
 from mjlab.entity import Entity
 from mjlab.envs.mdp.events import resolve_env_ids
 from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
+from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import (
   axis_angle_from_quat,
@@ -41,6 +43,9 @@ if TYPE_CHECKING:
   from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 _ROBOT = SceneEntityCfg("robot")
+# The palm body of either hand (``right_palm_link`` / ``left_palm_link``; the
+# robot carries one), as an entity body regex.
+PALM_BODY = r"(right|left)_palm_link"
 _OBJECT = SceneEntityCfg("object")
 
 
@@ -636,9 +641,9 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
 @dataclass(kw_only=True)
 class E2EGoalCommandCfg(ObjectPoseGoalCommandCfg):
   grasp_folder: str = ""
-  hand: str = "wuji_hand2_right"
+  hand: str = "wuji_hand2_left"
   robot_name: str = "robot"
-  palm_body: str = "right_palm_link"
+  palm_body: str = PALM_BODY
   tip_site_pattern: str = ".*_finger[1-5]_tip"
   # The episode starts with the object held (the goal terms count at once)
   # or on the table (they wait for the pick-up's grasped latch).
@@ -1000,8 +1005,8 @@ def reset_held_at_home(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | None,
   grasp_sets: tuple[str, ...],
-  hand: str = "wuji_hand2_right",
-  palm_body: str = "right_palm_link",
+  hand: str = "wuji_hand2_left",
+  palm_body: str = PALM_BODY,
   robot_cfg: SceneEntityCfg = _ROBOT,
   object_cfg: SceneEntityCfg = _OBJECT,
 ) -> None:
@@ -1151,7 +1156,7 @@ def pregrasp_table(
   seed: int = 0,
   clearance: float = 0.01,
   palm_box: tuple[tuple[float, float], ...] | None = None,
-  palm_body: str = "right_palm_link",
+  palm_body: str = PALM_BODY,
   robot_cfg: SceneEntityCfg = _ROBOT,
   object_cfg: SceneEntityCfg = _OBJECT,
 ) -> dict[str, torch.Tensor]:
@@ -1306,10 +1311,10 @@ def reset_pregrasp(
 # Hand keypoints: (body, offset in the body frame, weight); fingertips (pad
 # points on the tip sites) weigh 2.0 as in RobustDexGrasp, the rest 0.5.
 HAND_KEYPOINT_BODIES = (
-  ("right_palm_link", (0.0, 0.0, -0.04), 0.5),
-  ("right_palm_link", (0.0, 0.0, -0.08), 0.5),
+  (PALM_BODY, (0.0, 0.0, -0.04), 0.5),
+  (PALM_BODY, (0.0, 0.0, -0.08), 0.5),
   *(
-    (f"right_finger{f}_link{k}", (0.0, 0.0, 0.0), 0.5)
+    (f".*_finger{f}_link{k}", (0.0, 0.0, 0.0), 0.5)
     for f in range(1, 6)
     for k in (2, 3, 4)
   ),
@@ -1537,6 +1542,55 @@ def object_push(
   return torch.where(pu.grasped, torch.zeros_like(moved), moved)
 
 
+PART_BOX_SLOTS = 4  # box slots in the observation (compound_objects.PART_BOXES)
+PART_BOX_DIM = 13  # per slot: centre (3), the three half-axis vectors (9), present
+
+
+def object_part_boxes(
+  env: ManagerBasedRlEnv, compound: str, num_slots: int = PART_BOX_SLOTS
+) -> torch.Tensor:
+  """[N, num_slots * 13] the object's part boxes (compound_objects.PART_BOXES)
+  in the base frame, slot by slot: the centre, the box's three axes scaled by
+  its half extents (x, y, z of the box), and 1; slots the object has no box
+  for are all zeros."""
+  from wuji_mjlab.assets.objects.inhand_object.compound_objects import part_boxes
+
+  obj: Entity = env.scene[_OBJECT.name]
+  cache = env.__dict__.setdefault("_wuji_part_boxes", {})
+  if compound not in cache:
+    boxes = part_boxes(compound)
+    if len(boxes) > num_slots:
+      raise ValueError(f"{compound}: {len(boxes)} part boxes, {num_slots} slots")
+    bodies = [obj.find_bodies(b.body, preserve_order=True)[0][0] for b in boxes]
+    dev = env.device
+    cache[compound] = (
+      torch.tensor(bodies, device=dev, dtype=torch.long),
+      torch.tensor([b.center for b in boxes], device=dev, dtype=torch.float32),
+      # [S, 3, 3]: columns the box axes times the half extents (body frame).
+      torch.tensor(
+        [np.asarray(b.axes) * np.asarray(b.half) for b in boxes],
+        device=dev,
+        dtype=torch.float32,
+      ),
+    )
+  bodies, center, axes = cache[compound]
+  n, s = env.num_envs, len(bodies)
+  base_pos, base_quat = _base_pose(env)
+  pos = obj.data.body_link_pos_w[:, bodies]  # [N, S, 3]
+  quat = obj.data.body_link_quat_w[:, bodies]  # [N, S, 4]
+  bq = base_quat[:, None].expand(n, s, 4)
+  q_b = quat_mul(quat_inv(bq), quat)  # body orientations, base frame
+  p_b = quat_apply_inverse(bq, pos - base_pos[:, None])
+  r = matrix_from_quat(q_b)  # [N, S, 3, 3]
+  c = p_b + (r @ center[None, :, :, None]).squeeze(-1)
+  ax = (r @ axes[None]).transpose(-1, -2)  # [N, S, 3 axes, 3]
+  out = torch.zeros(n, num_slots, PART_BOX_DIM, device=env.device)
+  out[:, :s, :3] = c
+  out[:, :s, 3:12] = ax.reshape(n, s, 9)
+  out[:, :s, 12] = 1.0
+  return out.reshape(n, -1)
+
+
 def grasped_flag(env, command_name: str = "object_goal") -> torch.Tensor:
   """[N, 1] the grasped latch (observation)."""
   return _pickup(env, command_name).grasped.float()[:, None]
@@ -1591,3 +1645,176 @@ def joint_below(
     ids[joint_names] = robot.find_joints(joint_names)[0]
   q = robot.data.joint_pos[:, ids[joint_names]]
   return (limit - q).clamp_min(0.0).sum(-1)
+
+
+# -- physics randomization (teacher's privileged parameters) ----------------
+
+# One draw per env and parameter (startup); the privileged observation
+# reports them as below (0 at the nominal model).
+PHYSICS_PARAMS = (
+  "object_mass",  # scale - 1, every object body (inertia scaled alike)
+  "object_com_x",  # root body COM offset [cm]
+  "object_com_y",
+  "object_com_z",
+  "object_friction",  # scale - 1, every object collision geom
+  "hand_friction",  # scale - 1, the hand's collision geoms
+  "joint_stiffness",  # scale - 1, the articulation's spring
+  "joint_damping",  # scale - 1
+  "joint_frictionloss",  # scale - 1
+  "arm_kp",  # scale - 1, the arm's position actuators
+  "arm_kd",
+  "hand_kp",  # scale - 1, the hand's position actuators
+  "hand_kd",
+)
+_PHYS = {name: i for i, name in enumerate(PHYSICS_PARAMS)}
+PHYSICS_RANGES = {
+  "object_mass": (0.5, 1.5),
+  "object_com": (-0.005, 0.005),  # [m] per axis
+  "object_friction": (0.6, 1.4),
+  "hand_friction": (0.7, 1.3),
+  "joint_stiffness": (0.7, 1.3),
+  "joint_damping": (0.7, 1.3),
+  "joint_frictionloss": (0.7, 1.3),
+  "arm_kp": (0.8, 1.25),
+  "arm_kd": (0.7, 1.4),
+  "hand_kp": (0.8, 1.25),
+  "hand_kd": (0.7, 1.4),
+}
+
+
+def _physics_buffer(env) -> torch.Tensor:
+  buf = env.__dict__.get("_wuji_physics")
+  if buf is None:
+    buf = torch.zeros(env.num_envs, len(PHYSICS_PARAMS), device=env.device)
+    env.__dict__["_wuji_physics"] = buf
+  return buf
+
+
+@requires_model_fields(
+  "body_mass",
+  "body_inertia",
+  "body_ipos",
+  "geom_friction",
+  "jnt_stiffness",
+  "dof_damping",
+  "dof_frictionloss",
+  "actuator_gainprm",
+  "actuator_biasprm",
+  recompute=RecomputeLevel.set_const,
+)
+def randomize_physics(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  arm_actuators: tuple[str, ...],
+  hand_actuators: tuple[str, ...],
+  hand_geoms: str = r".*_col(lision)?$",
+  ranges: dict[str, tuple[float, float]] | None = None,
+) -> None:
+  """Draw the PHYSICS_PARAMS per env (uniform in ``ranges``, default
+  PHYSICS_RANGES; a parameter whose range is (1, 1) or (0, 0) stays nominal)
+  and write them into the model; the draws are kept for physics_params."""
+  env_ids = resolve_env_ids(env, env_ids).long()
+  if env_ids.numel() == 0:
+    return
+  r = {**PHYSICS_RANGES, **(ranges or {})}
+  n, dev = env_ids.numel(), env.device
+  m, default = env.sim.model, env.sim.get_default_field
+  obj: Entity = env.scene[_OBJECT.name]
+  robot: Entity = env.scene[_ROBOT.name]
+  buf = _physics_buffer(env)
+
+  def draw(key: str, shape=(1,)) -> torch.Tensor:
+    lo, hi = r[key]
+    return torch.empty(n, *shape, device=dev).uniform_(float(lo), float(hi))
+
+  def grid(ids: torch.Tensor):
+    return torch.meshgrid(env_ids, ids.long(), indexing="ij")
+
+  # Object mass and inertia, its root's COM.
+  bodies = obj.indexing.body_ids.long()
+  s = draw("object_mass")
+  e, b = grid(bodies)
+  m.body_mass[e, b] = default("body_mass")[bodies] * s
+  m.body_inertia[e, b] = default("body_inertia")[bodies] * s[..., None]
+  buf[env_ids, _PHYS["object_mass"]] = s[:, 0] - 1.0
+  com = draw("object_com", (3,))
+  root = bodies[:1]
+  m.body_ipos[env_ids, root[0]] = default("body_ipos")[root[0]] + com
+  buf[env_ids, _PHYS["object_com_x"] : _PHYS["object_com_z"] + 1] = com * 100.0
+
+  # Friction: the object's and the hand's collision geoms.
+  model = env.sim.mj_model
+  obj_geoms = torch.tensor(
+    [
+      g
+      for g in obj.indexing.geom_ids.tolist()
+      if model.geom_contype[g] or model.geom_conaffinity[g]
+    ],
+    device=dev,
+  )
+  hand = [
+    g
+    for g, name in zip(robot.indexing.geom_ids.tolist(), robot.geom_names, strict=True)
+    if (model.geom_contype[g] or model.geom_conaffinity[g])
+    and "hand" in model.geom(g).name
+    and re.fullmatch(hand_geoms, name)
+  ]
+  hand_geom_ids = torch.tensor(hand, device=dev)
+  for key, ids in (("object_friction", obj_geoms), ("hand_friction", hand_geom_ids)):
+    s = draw(key)
+    e, g = grid(ids)
+    m.geom_friction[e, g, 0] = default("geom_friction")[ids, 0] * s
+    buf[env_ids, _PHYS[key]] = s[:, 0] - 1.0
+
+  # The articulation's spring, damper and dry friction.
+  joints = obj.indexing.joint_ids.long()
+  hinge = torch.tensor(
+    [j for j in joints.tolist() if model.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE],
+    device=dev,
+  )
+  dofs = torch.tensor([int(model.jnt_dofadr[j]) for j in hinge.tolist()], device=dev)
+  for key, fld, ids in (
+    ("joint_stiffness", "jnt_stiffness", hinge),
+    ("joint_damping", "dof_damping", dofs),
+    ("joint_frictionloss", "dof_frictionloss", dofs),
+  ):
+    s = draw(key)
+    e, j = grid(ids)
+    getattr(m, fld)[e, j] = default(fld)[ids] * s
+    buf[env_ids, _PHYS[key]] = s[:, 0] - 1.0
+
+  # Position actuators: kp (gain, bias 1) and kd (bias 2).
+  for part, names in (("arm", arm_actuators), ("hand", hand_actuators)):
+    idx, _ = robot.find_actuators(names, preserve_order=True)
+    ctrl = robot.indexing.ctrl_ids[torch.tensor(idx, device=dev)].long()
+    kp, kd = draw(f"{part}_kp"), draw(f"{part}_kd")
+    e, c = grid(ctrl)
+    m.actuator_gainprm[e, c, 0] = default("actuator_gainprm")[ctrl, 0] * kp
+    m.actuator_biasprm[e, c, 1] = default("actuator_biasprm")[ctrl, 1] * kp
+    m.actuator_biasprm[e, c, 2] = default("actuator_biasprm")[ctrl, 2] * kd
+    buf[env_ids, _PHYS[f"{part}_kp"]] = kp[:, 0] - 1.0
+    buf[env_ids, _PHYS[f"{part}_kd"]] = kd[:, 0] - 1.0
+
+
+def physics_params(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """[N, 13] this env's randomized physics (PHYSICS_PARAMS; zeros where
+  nothing was randomized)."""
+  return _physics_buffer(env)
+
+
+def object_velocity_b(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """[N, 6] the object's linear and angular velocity, base frame."""
+  obj: Entity = env.scene[_OBJECT.name]
+  _, base_quat = _base_pose(env)
+  return torch.cat(
+    (
+      quat_apply_inverse(base_quat, obj.data.root_link_lin_vel_w),
+      quat_apply_inverse(base_quat, obj.data.root_link_ang_vel_w),
+    ),
+    -1,
+  )
+
+
+def contact_found(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
+  """[N, P] 1 where each of the sensor's primaries is in contact."""
+  return (env.scene[sensor_name].data.found > 0).float().reshape(env.num_envs, -1)

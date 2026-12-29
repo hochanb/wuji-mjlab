@@ -503,12 +503,21 @@ from .e2e_ur5e import build_e2e_ur5e_env_cfg  # noqa: E402
 
 register_mjlab_task(
   task_id=_E2E_UR5E_TASK,
-  env_cfg=build_e2e_ur5e_env_cfg(),
-  play_env_cfg=build_e2e_ur5e_env_cfg(play=True),
+  # The registered default: the left hand from a pre-grasp start (the left
+  # hand has no starting grasp sets for the stapler); train_stages.py builds
+  # each stage's own env from its training file (its hand, objects, sets).
+  env_cfg=build_e2e_ur5e_env_cfg(start="pregrasp"),
+  play_env_cfg=build_e2e_ur5e_env_cfg(play=True, start="pregrasp"),
   # Short rollouts (16 steps, 8 minibatches): on the cube g2g runs they beat
   # 100-step rollouts at equal samples and time.
   rl_cfg=replace(
     _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "E2E_UR5e_Hand2_50Hz"),
+    # As SimToolReal: the actor sees only the deployable observations (an
+    # LSTM actor, train_stages.py, integrates their history); the critic
+    # everything, noise-free, with the privileged state and the contacts
+    # (asymmetric). A privileged teacher: agent.obs_groups.actor=[policy,
+    # privileged].
+    obs_groups={"actor": ("policy",), "critic": ("critic",)},
     num_steps_per_env=16,
     algorithm=replace(
       _wrist_rl_cfg(_E2E_UR5E_EXPERIMENT, "").algorithm, num_mini_batches=8

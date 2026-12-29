@@ -11,7 +11,7 @@ centre of mass, so the reorient task terms that look up ``cube`` /
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import mujoco
@@ -738,8 +738,146 @@ def articulated_body(name: str, point) -> str:
   return "cube"
 
 
-def compound_spec(name: str) -> mujoco.MjSpec:
-  parts = COMPOUND_OBJECTS[name]()
+# -- category instances (ArtManip-style procedural variation) ---------------
+
+
+@dataclass(frozen=True)
+class Variant:
+  """An instance of a compound's category: the whole object scaled along
+  its x, y, z axes (sizes and positions, in the released pose: a hinged
+  part is scaled shut, then opened), and its joint's limit scaled
+  (``joint_scale``: the hinge's opening angle or the slide's travel)."""
+
+  scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+  joint_scale: float = 1.0
+
+
+# Per category: the scale range of each axis, axes drawn together (``tie``:
+# a cylinder's cross-section stays round), the joint limit's scale range and
+# the articulation's physics (scales of the nominal stiffness, damping and
+# dry friction; emdp.randomize_physics).
+VARIANT_RANGES: dict[str, dict] = {
+  "stapler_pd": {
+    "scale": ((0.8, 1.2), (0.75, 1.25), (0.75, 1.4)),
+    "tie": (),
+    "joint": (0.67, 1.6),  # opening 5 .. 12 deg
+    "physics": {"joint_stiffness": (0.6, 1.6), "joint_damping": (0.5, 2.0)},
+  },
+  "tong_pd": {
+    "scale": ((0.8, 1.15), (0.75, 1.3), (0.75, 1.5)),
+    "tie": (),
+    "joint": (0.67, 1.67),  # opening 10 .. 25 deg
+    "physics": {"joint_stiffness": (0.6, 1.6), "joint_damping": (0.5, 2.0)},
+  },
+  "cutter_pd": {
+    "scale": ((0.8, 1.2), (0.75, 1.25), (0.75, 1.3)),
+    "tie": (),
+    "joint": (0.8, 1.2),  # travel 4 .. 6 cm (at x scale 1)
+    "physics": {"joint_damping": (0.5, 2.0), "joint_frictionloss": (0.5, 2.0)},
+  },
+  "syringe_pd": {
+    "scale": ((0.8, 1.25), (0.75, 1.3), (0.75, 1.3)),
+    "tie": ((1, 2),),  # the barrel's round cross-section (y, z)
+    "joint": (0.7, 1.0),  # travel 2.5 .. 3.5 cm (at x scale 1)
+    "physics": {"joint_stiffness": (0.6, 1.6), "joint_damping": (0.5, 2.0)},
+  },
+  "spray_pd": {
+    "scale": ((0.8, 1.2), (0.8, 1.2), (0.8, 1.2)),
+    "tie": ((0, 1),),  # the can's round cross-section (x, y)
+    "joint": (0.7, 1.2),  # trigger travel 8 .. 14 mm (at z scale 1)
+    "physics": {"joint_stiffness": (0.6, 1.6), "joint_damping": (0.5, 2.0)},
+  },
+}
+
+
+def sample_variant(name: str, rng: np.random.Generator) -> Variant:
+  r = VARIANT_RANGES[name]
+  s = [float(rng.uniform(*lim)) for lim in r["scale"]]
+  for group in r["tie"]:
+    for k in group[1:]:
+      s[k] = s[group[0]]
+  return Variant(scale=tuple(s), joint_scale=float(rng.uniform(*r["joint"])))
+
+
+def _rot(quat) -> np.ndarray:
+  m = np.zeros(9)
+  mujoco.mju_quat2Mat(m, np.asarray(quat, float))
+  return m.reshape(3, 3)
+
+
+def _scale_parts(parts: list[Part], s) -> list[Part]:
+  """Parts scaled along the frame's axes (axis-aligned parts: a cylinder's
+  radius by the mean of its two cross axes' scales)."""
+  s = np.asarray(s, float)
+  out = []
+  for p in parts:
+    g = np.abs(_rot(p.quat)).T @ s  # the part's own axes' scales
+    if p.kind == "box":
+      size = tuple((np.asarray(p.size) * g).tolist())
+    else:
+      size = (p.size[0] * float(np.sqrt(g[0] * g[1])), p.size[1] * float(g[2]))
+    out.append(
+      Part(
+        p.kind, size, tuple((np.asarray(p.pos) * s).tolist()), p.rgba, p.quat, p.density
+      )
+    )
+  return out
+
+
+_HINGED = {"stapler_pd": stapler_parts, "tong_pd": tong_parts}
+
+
+def variant_parts(name: str, v: Variant) -> list[Part]:
+  if name in _HINGED:
+    # Scaled shut, then opened about the (scaled) hinge by the variant's angle.
+    joint = ARTICULATIONS[name][0]
+    nominal_deg = float(np.degrees(joint.range[1]))
+    parts = _scale_parts(_HINGED[name](0.0), v.scale)
+    hinge = np.asarray(parts[1].pos, float)
+    half = np.radians(-nominal_deg * v.joint_scale) / 2
+    quat = (float(np.cos(half)), 0.0, float(np.sin(half)), 0.0)
+    moved = set(joint.parts)
+    opened = _rotate_about([parts[k] for k in sorted(moved)], hinge, quat)
+    lookup = dict(zip(sorted(moved), opened, strict=True))
+    return [lookup.get(k, part) for k, part in enumerate(parts)]
+  return _scale_parts(COMPOUND_OBJECTS[name](), v.scale)
+
+
+def variant_articulations(name: str, v: Variant) -> tuple[PartJoint, ...]:
+  s = np.asarray(v.scale, float)
+  out = []
+  for j in ARTICULATIONS.get(name, ()):
+    if j.kind == "hinge":
+      hinge = np.asarray(variant_parts(name, v)[1].pos, float)
+      lo, hi = j.range
+      out.append(
+        replace(
+          j,
+          anchor=tuple(hinge.tolist()),
+          range=(lo * v.joint_scale, hi * v.joint_scale),
+        )
+      )
+    else:
+      along = float(np.abs(np.asarray(j.axis, float)) @ s)  # the slide axis' scale
+      k = along * v.joint_scale
+      out.append(
+        replace(
+          j,
+          anchor=tuple((np.asarray(j.anchor, float) * s).tolist()),
+          range=(j.range[0] * k, j.range[1] * k),
+          springref=j.springref * along,
+        )
+      )
+  return tuple(out)
+
+
+def compound_spec(name: str, variant: Variant | None = None) -> mujoco.MjSpec:
+  """The compound as an MjSpec (``variant``: an instance of its category,
+  variant_parts / variant_articulations; None the nominal object)."""
+  if variant is None:
+    parts, joints = COMPOUND_OBJECTS[name](), ARTICULATIONS.get(name, ())
+  else:
+    parts, joints = variant_parts(name, variant), variant_articulations(name, variant)
   masses = np.array([p.density * p.volume for p in parts])
   com = _parts_com(parts)
 
@@ -750,7 +888,7 @@ def compound_spec(name: str) -> mujoco.MjSpec:
   # Articulated parts go on child bodies (same frame as the root, so every
   # part keeps its place) moving on their joint.
   owner = {}
-  for joint in ARTICULATIONS.get(name, ()):
+  for joint in joints:
     child = root.add_body(name=f"cube_{joint.name}")
     kind = (
       mujoco.mjtJoint.mjJNT_SLIDE
@@ -816,3 +954,81 @@ def get_compound_object_cfg(name: str) -> EntityCfg:
   from mjlab.entity import EntityCfg
 
   return EntityCfg(spec_fn=partial(compound_spec, name))
+
+
+# Part boxes: per compound, the slots of its big pieces, each a (name, parts)
+# group of parts on one body (indices into the compound's parts). Slots mean
+# the same across a category: 0 the body, 1 the moving part, 2 a second body
+# piece (the syringe's flange). Small pieces (hinge pins, the cutter's blade
+# inside the handle) are left out.
+PART_BOXES: dict[str, tuple[tuple[str, tuple[int, ...]], ...]] = {
+  "stapler_pd": (("base_plate", (0,)), ("lid", (2, 3, 4, 5))),
+  "tong_pd": (("lower_arm", (0, 2)), ("upper_arm", (3, 4))),
+  "cutter_pd": (("handle", (0,)), ("slider", (2,))),
+  "syringe_pd": (("barrel", (0, 2)), ("plunger", (3, 4)), ("flange", (1,))),
+  "spray_pd": (("can", (0,)), ("trigger", (1,))),
+}
+
+
+@dataclass(frozen=True)
+class PartBox:
+  """A slot's box in its body's frame (the compound spec's ``cube`` or
+  ``cube_<joint>``, all joints at 0): centre, axes (columns, the body's x, y,
+  z order) and half extents along them."""
+
+  name: str
+  body: str
+  center: tuple[float, float, float]
+  axes: tuple[tuple[float, float, float], ...]
+  half: tuple[float, float, float]
+
+
+def part_boxes(name: str, variant: Variant | None = None) -> list[PartBox]:
+  """The compound's slot boxes (PART_BOXES): the tightest box around each
+  slot's parts in the frame of its largest part, the axes reordered to the
+  body's nearest (a box stays tight on the stapler's lid opened about its
+  hinge)."""
+  model = compound_spec(name, variant).compile()
+  signs = np.array(np.meshgrid([-1, 1], [-1, 1], [-1, 1])).reshape(3, -1).T
+
+  def rot(q) -> np.ndarray:
+    m = np.zeros(9)
+    mujoco.mju_quat2Mat(m, np.asarray(q, float))
+    return m.reshape(3, 3)
+
+  boxes = []
+  for slot, parts in PART_BOXES[name]:
+    geoms = [
+      mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, "cube" if k == 0 else f"cube_{k}"
+      )
+      for k in parts
+    ]
+    bodies = {int(model.geom_bodyid[g]) for g in geoms}
+    if len(bodies) != 1:
+      raise ValueError(f"part box {name}/{slot}: parts on several bodies")
+    largest = max(geoms, key=lambda g: float(np.prod(model.geom_aabb[g, 3:])))
+    frame = rot(model.geom_quat[largest])
+    order = np.argmax(np.abs(frame), axis=1)
+    frame = frame[:, order] * np.sign(frame[np.arange(3), order])
+    pts = np.concatenate(
+      [
+        model.geom_pos[g]
+        + (model.geom_aabb[g, :3] + signs * model.geom_aabb[g, 3:])
+        @ rot(model.geom_quat[g]).T
+        for g in geoms
+      ]
+    )
+    local = pts @ frame
+    lo, hi = local.min(0), local.max(0)
+    body = model.body(bodies.pop()).name
+    boxes.append(
+      PartBox(
+        name=slot,
+        body=body,
+        center=tuple(((lo + hi) / 2 @ frame.T).tolist()),
+        axes=tuple(map(tuple, frame.tolist())),
+        half=tuple(((hi - lo) / 2).tolist()),
+      )
+    )
+  return boxes

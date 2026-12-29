@@ -49,24 +49,30 @@ class HandSpec:
     return self.fingers * self.joints_per_finger
 
 
-HANDS = {"wuji_hand2_right": HandSpec(fingers=5, joints_per_finger=4, pad_depth=0.005)}
+HANDS = {
+  "wuji_hand2_right": HandSpec(fingers=5, joints_per_finger=4, pad_depth=0.005),
+  "wuji_hand2_left": HandSpec(fingers=5, joints_per_finger=4, pad_depth=0.005),
+}
+# The model side of each hand (wuji_hand2_cfg.wuji_hand2_xml_path).
+HAND_SIDES = {"wuji_hand2_right": "right", "wuji_hand2_left": "left"}
 
 
 @cache
 def hand_joint_limits(hand: str) -> tuple[tuple[str, ...], np.ndarray, np.ndarray]:
   """Finger joint names (grasp order) with their range and soft limits
   [(F*J, 2) rad], from the hand model the env uses (compiled once)."""
-  if hand != "wuji_hand2_right":
+  if hand not in HAND_SIDES:
     raise GraspStageError(f"no joint limits for hand {hand!r}")
+  side = HAND_SIDES[hand]
   from wuji_mjlab.tasks.reorient.config.wuji_hand2.env_cfgs import (
     get_wuji_hand2_rig_cfg,
   )
 
-  robot = get_wuji_hand2_rig_cfg("right")
+  robot = get_wuji_hand2_rig_cfg(side)
   model = robot.spec_fn().compile()
   spec = HANDS[hand]
   names = tuple(
-    f"right_finger{f}_joint{j}"
+    f"{side}_finger{f}_joint{j}"
     for f in range(1, spec.fingers + 1)
     for j in range(1, spec.joints_per_finger + 1)
   )
