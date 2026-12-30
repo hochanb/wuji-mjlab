@@ -30,6 +30,7 @@ from mjlab.utils.lab_api.math import (
   quat_apply,
   quat_apply_inverse,
   quat_error_magnitude,
+  quat_from_angle_axis,
   quat_from_euler_xyz,
   quat_inv,
   quat_mul,
@@ -175,11 +176,19 @@ class ObjectPoseGoalCommand(CommandTerm):
       quat_mul(base_quat, self.goal_quat_b),
     )
 
-  def object_pose_b(self) -> tuple[torch.Tensor, torch.Tensor]:
-    """The object's pose in the base frame."""
+  def object_pose_b(self, error=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """The object's pose in the base frame (``error``: as estimated,
+    object_pose_error)."""
     base_pos, base_quat = _base_pose(self._env)
-    pos = quat_apply_inverse(base_quat, self.object.data.root_link_pos_w - base_pos)
-    return pos, quat_mul(quat_inv(base_quat), self.object.data.root_link_quat_w)
+    pos, quat = _perturb(
+      self.object.data.root_link_pos_w,
+      self.object.data.root_link_quat_w,
+      self.object.data.root_link_pos_w,
+      error,
+    )
+    return quat_apply_inverse(base_quat, pos - base_pos), quat_mul(
+      quat_inv(base_quat), quat
+    )
 
   def _update_metrics(self) -> None:
     pos, quat = self.object_pose_b()
@@ -267,22 +276,67 @@ class ObjectPoseGoalCommandCfg(CommandTermCfg):
     return ObjectPoseGoalCommand(self, env)
 
 
+def _perturb(pos, quat, root, error):
+  """Poses (``pos``, ``quat``, world) of object bodies moved with the object
+  by ``error`` = (dp, dq): its root (``root``) shifted by dp and the object
+  turned by dq (world frame) about it. None: unchanged."""
+  if error is None:
+    return pos, quat
+  dp, dq = error
+  dq = dq.expand(*quat.shape[:-1], 4)
+  return root + dp + quat_apply(dq, pos - root), quat_mul(dq, quat)
+
+
+def object_pose_error(
+  env: ManagerBasedRlEnv, pos_noise: float, rot_noise: float, group: str
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+  """This step's error of the object's estimated pose, shared by the
+  observations that read it (object_pose, goal_error, tip_error): a shift
+  (uniform in +-pos_noise per world axis [m]) and a turn (axis-angle uniform
+  in +-rot_noise per axis [rad]); None where ``group``'s observations are
+  not corrupted (play, the benchmark)."""
+  manager = getattr(env, "observation_manager", None)
+  group_cfg = manager.cfg.get(group) if manager is not None else None
+  if group_cfg is None or not group_cfg.enable_corruption:
+    return None
+  key = int(getattr(env, "common_step_counter", 0))
+  cached = env.__dict__.get("_wuji_object_pose_error")
+  if cached is not None and cached[0] == key:
+    return cached[1]
+  n, dev = env.num_envs, env.device
+  dp = (torch.rand(n, 3, device=dev) * 2 - 1) * pos_noise
+  aa = (torch.rand(n, 3, device=dev) * 2 - 1) * rot_noise
+  angle = aa.norm(dim=-1)
+  axis = aa / angle.clamp_min(1e-9)[:, None]
+  error = (dp, quat_from_angle_axis(angle, axis))
+  env.__dict__["_wuji_object_pose_error"] = (key, error)
+  return error
+
+
+def _pose_error(env, noise):
+  return None if noise is None else object_pose_error(env, **noise)
+
+
 def object_pose_b(
-  env: ManagerBasedRlEnv, command_name: str = "object_goal"
+  env: ManagerBasedRlEnv, command_name: str = "object_goal", noise: dict | None = None
 ) -> torch.Tensor:
-  """[N, 7] the object's pose in the base frame (position, wxyz quaternion)."""
-  pos, quat = env.command_manager.get_term(command_name).object_pose_b()
+  """[N, 7] the object's pose in the base frame (position, wxyz quaternion);
+  ``noise``: as estimated (object_pose_error's arguments)."""
+  pos, quat = env.command_manager.get_term(command_name).object_pose_b(
+    _pose_error(env, noise)
+  )
   return torch.cat((pos, quat), -1)
 
 
 def object_goal_error(
-  env: ManagerBasedRlEnv, command_name: str = "object_goal"
+  env: ManagerBasedRlEnv, command_name: str = "object_goal", noise: dict | None = None
 ) -> torch.Tensor:
   """[N, 6] what is left to the object's goal pose, base frame: the goal
   position minus the object's, and the rotation from the object's
-  orientation to the goal's as an axis-angle vector."""
+  orientation to the goal's as an axis-angle vector (``noise``: from the
+  estimated pose)."""
   cmd = env.command_manager.get_term(command_name)
-  pos, quat = cmd.object_pose_b()
+  pos, quat = cmd.object_pose_b(_pose_error(env, noise))
   rot = axis_angle_from_quat(quat_mul(cmd.goal_quat_b, quat_inv(quat)))
   return torch.cat((cmd.goal_pos_b - pos, rot), -1)
 
@@ -509,10 +563,11 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
   def joint_goal(self) -> torch.Tensor:
     return self._g_joint_q[self.grasp_index]
 
-  def tip_errors(self) -> tuple[torch.Tensor, torch.Tensor]:
+  def tip_errors(self, error=None) -> tuple[torch.Tensor, torch.Tensor]:
     """[N, F, 3] fingertip pad point minus its touching position (target +
     pad depth along the normal), object frame; [N, F] cosine of (tip -
-    target) with the normal."""
+    target) with the normal. ``error``: the object where it is estimated to
+    be (object_pose_error)."""
     i = self.grasp_index
     site_pos = self.robot.data.site_pos_w[:, self.tip_sites]
     site_quat = self.robot.data.site_quat_w[:, self.tip_sites]
@@ -524,6 +579,9 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
     bquat = torch.gather(
       self.object.data.body_link_quat_w, 1, body[..., None].expand(-1, -1, 4)
     )
+    if error is not None:
+      root = self.object.data.root_link_pos_w[:, None].expand_as(bpos)
+      bpos, bquat = _perturb(bpos, bquat, root, tuple(e[:, None] for e in error))
     target = bpos + quat_apply(bquat, self._g_tip_pts[i])
     normal = quat_apply(bquat, self._g_tip_nrm[i])
     offset = tip - (target + self._pad_depth * normal)
@@ -934,9 +992,12 @@ def wrist_target(env, command_name: str = "object_goal") -> torch.Tensor:
   return _cmd(env, command_name).wrist_target_in_palm()
 
 
-def tip_error(env, command_name: str = "object_goal") -> torch.Tensor:
-  """[N, 15] fingertip offsets from their touching positions, object frame."""
-  return _cmd(env, command_name).tip_errors()[0].flatten(1)
+def tip_error(
+  env, command_name: str = "object_goal", noise: dict | None = None
+) -> torch.Tensor:
+  """[N, 15] fingertip offsets from their touching positions, object frame
+  (``noise``: on the estimated object)."""
+  return _cmd(env, command_name).tip_errors(_pose_error(env, noise))[0].flatten(1)
 
 
 def joint_goal(env, command_name: str = "object_goal") -> torch.Tensor:
