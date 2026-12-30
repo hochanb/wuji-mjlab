@@ -7,8 +7,9 @@ The benchmark owns the physics, resets and actions; this adapter adds what
 our policy reads, without changing them: the training env's policy
 observation group (rebuilt from build_e2e_ur5e_env_cfg), its goal command (the
 episode's goal pose and reference grasp instead of a sampled one) and its
-contact sensors; and it turns the policy's delta actions into the absolute
-joint targets the benchmark takes, as the training env's action terms do.
+contact sensors; and it turns the policy's delta actions (through the
+terms' EMA) into the absolute joint targets the benchmark takes, as the
+training env's action terms do.
 
 Actors: an MLP (PPO, or a SAPG leader) or SAPG's LSTM actor (the leader's
 block vector, an LSTM state per env, cleared on its reset). The observation
@@ -129,7 +130,7 @@ class WujiE2EPolicy:
         "bench policy: the episode set's grasps differ from the goal grasp set"
       )
     robot = env.scene["robot"]
-    ids, lo, hi, delta, squeeze = [], [], [], [], []
+    ids, lo, hi, delta, squeeze, ema = [], [], [], [], [], []
     for term in self._train_actions.values():
       tid, names = robot.find_joints_by_actuator_names(term.actuator_names)
       soft = robot.data.soft_joint_pos_limits[0, tid]
@@ -145,6 +146,8 @@ class WujiE2EPolicy:
         s[[i for i, n in enumerate(names) if re.fullmatch(pattern, n)]] = v
       ids += list(tid)
       lo.append(lo_), hi.append(hi_), delta.append(d), squeeze.append(s)
+      alpha = getattr(term, "ema_alpha", None)
+      ema.append(torch.full((len(tid),), 1.0 if alpha is None else alpha, device=dev))
       self._warmup = int(np.ceil(term.warmup_time_s / env.step_dt - 1e-9))
     bench_ids = []
     for term in env.action_manager._terms.values():
@@ -156,7 +159,10 @@ class WujiE2EPolicy:
     self._ids = torch.tensor(ids, device=dev)
     self._lo, self._hi = torch.cat(lo), torch.cat(hi)
     self._delta, self._squeeze = torch.cat(delta), torch.cat(squeeze)
+    # The joints' commands: the targets through the terms' EMA (1: none).
+    self._ema = torch.cat(ema)
     self._target = robot.data.joint_pos[:, self._ids].clone()
+    self._command = self._target.clone()
     self._net = _load_actor(self.checkpoint, dev)
     self._h = None  # the LSTM state (RecurrentActor), zeros at first
     self._check_layout(env)
@@ -213,6 +219,7 @@ class WujiE2EPolicy:
     # Out of place: act (in the benchmark's inference mode) made it an
     # inference tensor, and the next batch's reset runs outside.
     self._target = torch.where(hit, fresh, self._target)
+    self._command = torch.where(hit, fresh, self._command)
     self.env.__dict__["_wuji_raw_action"][env_ids] = 0.0
     if isinstance(self._net, RecurrentActor) and self._h is not None:
       keep = torch.ones(self.env.num_envs, 1, device=self._target.device)
@@ -230,7 +237,9 @@ class WujiE2EPolicy:
     )
     warm = (self.env.episode_length_buf < self._warmup)[:, None]
     self._target = torch.where(warm, self._target, moved)
-    return self._target
+    smoothed = self._ema * self._target + (1.0 - self._ema) * self._command
+    self._command = torch.where(warm, self._target, smoothed)
+    return self._command
 
 
 class RecurrentActor(torch.nn.Module):
