@@ -317,6 +317,11 @@ GRASP_REWARDS = (
 GRASP_OBSERVATIONS = ("wrist_target", "tip_error", "joint_goal")
 
 
+# The policy's estimate of the object's pose: off by up to 5 mm per axis and
+# 0.01 rad about each axis, one error a step for the object's pose, the goal
+# error and the fingertip errors.
+OBJECT_POS_NOISE = 0.005
+OBJECT_ROT_NOISE = 0.01
 # Upstream wuji-mjlab (v2026.12.25) settings for the WUJI Hand 2 (its
 # reorient task): 200 Hz physics under the 50 Hz control with its solver
 # iterations and impratio; the finger targets smoothed (EMA) and a stronger
@@ -503,6 +508,15 @@ def build_e2e_ur5e_env_cfg(
   def noisy(n: float) -> Unoise:
     return Unoise(n_min=-n, n_max=n)
 
+  noisy_goal = {
+    **goal,
+    "noise": {
+      "pos_noise": OBJECT_POS_NOISE,
+      "rot_noise": OBJECT_ROT_NOISE,
+      "group": "policy",
+    },
+  }
+
   goal_terms = {
     "goal_pose": ObservationTermCfg(
       func=mdp.generated_commands, params={"command_name": "object_goal"}
@@ -519,9 +533,9 @@ def build_e2e_ur5e_env_cfg(
       func=mdp.joint_pos_rel, params={"biased": True}, noise=noisy(0.005)
     ),
     "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel, noise=noisy(0.05)),
-    "object_pose": ObservationTermCfg(
-      func=emdp.object_pose_b, params=goal, noise=noisy(0.005)
-    ),
+    # One error of the object's estimated pose a step, shared with
+    # goal_error and tip_error below.
+    "object_pose": ObservationTermCfg(func=emdp.object_pose_b, params=noisy_goal),
     # The object's big pieces as boxes (base frame), category slots.
     "object_part_boxes": ObservationTermCfg(
       func=emdp.object_part_boxes,
@@ -529,6 +543,8 @@ def build_e2e_ur5e_env_cfg(
       noise=noisy(0.003),
     ),
     **goal_terms,
+    "goal_error": ObservationTermCfg(func=emdp.object_goal_error, params=noisy_goal),
+    "tip_error": ObservationTermCfg(func=emdp.tip_error, params=noisy_goal),
     "actions": ObservationTermCfg(func=mdp.last_action),
   }
   privileged = {
@@ -543,7 +559,15 @@ def build_e2e_ur5e_env_cfg(
     "keypoint_distance": ObservationTermCfg(func=emdp.keypoint_distance, params=goal),
   }
   critic = {
-    **{k: replace(t, noise=None) for k, t in policy.items()},
+    # The true values: no noise, nor the shared object-pose error.
+    **{
+      k: replace(
+        t,
+        noise=None,
+        params={p: v for p, v in (t.params or {}).items() if p != "noise"},
+      )
+      for k, t in policy.items()
+    },
     "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel),
     **privileged,
     "hand_object_contacts": ObservationTermCfg(
