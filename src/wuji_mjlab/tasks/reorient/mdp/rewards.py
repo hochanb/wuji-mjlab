@@ -15,6 +15,7 @@ from wuji_mjlab.tasks.reorient.mdp.runtime_state import (
   get_fingertip_contact_binding,
   get_reorient_runtime_state,
 )
+from wuji_mjlab.utils.curriculum import get_curriculum_value
 from wuji_mjlab.utils.reward_decorators import curriculum_scaled
 
 
@@ -323,7 +324,9 @@ class ActionHighFreqPenalty(ManagerTermBase):
       self._c2[env_ids] = 0.0
       self._age[env_ids] = 0
 
-  def __call__(self, env, **_params) -> torch.Tensor:
+  def __call__(
+    self, env, curriculum_term: str = "", curriculum_min: float = 0.0, **_params
+  ) -> torch.Tensor:
     c = getattr(env.action_manager.get_term(self._action_name), self._signal)
     if self._c1 is None:
       self._c1 = torch.zeros_like(c)
@@ -335,7 +338,68 @@ class ActionHighFreqPenalty(ManagerTermBase):
     self._c2 = self._c1
     self._c1 = c.clone()
     self._age = self._age + 1
-    return penalty
+    return penalty * _curriculum_scale(env, curriculum_term, curriculum_min)
+
+
+def _curriculum_scale(env, curriculum_term: str, curriculum_min: float) -> float:
+  """The curriculum term's value (at least ``curriculum_min``); 1 without one."""
+  if not curriculum_term:
+    return 1.0
+  return max(float(curriculum_min), get_curriculum_value(env, curriculum_term, 1.0))
+
+
+class ProcessedActionRatePenalty(ManagerTermBase):
+  """First difference of one action term's command signal (upstream
+  wuji-mjlab's ``target_rate``): ``action_name`` / ``signal`` as in
+  ``ActionHighFreqPenalty``."""
+
+  def __init__(self, cfg, env):
+    super().__init__(env)
+    params = getattr(cfg, "params", None) or {}
+    self._action_name = params.get("action_name", FINGER_ACTION)
+    self._signal = params.get("signal", "processed_action")
+    self._prev: torch.Tensor | None = None
+    self._age: torch.Tensor | None = None
+
+  def reset(self, env_ids=None) -> None:
+    if self._prev is None:
+      return
+    if env_ids is None:
+      self._prev.zero_()
+      self._age.zero_()
+    else:
+      self._prev[env_ids] = 0.0
+      self._age[env_ids] = 0
+
+  def __call__(
+    self, env, curriculum_term: str = "", curriculum_min: float = 0.0, **_params
+  ) -> torch.Tensor:
+    c = getattr(env.action_manager.get_term(self._action_name), self._signal)
+    if self._prev is None:
+      self._prev = torch.zeros_like(c)
+      self._age = torch.zeros(c.shape[0], dtype=torch.long, device=c.device)
+    penalty = torch.sum((c - self._prev).square(), dim=-1)
+    penalty.masked_fill_(self._age < 1, 0.0)
+    self._prev.copy_(c)
+    self._age.add_(1)
+    return penalty * _curriculum_scale(env, curriculum_term, curriculum_min)
+
+
+def action_sat_hinge(
+  env,
+  threshold: float = 0.90,
+  max_excess: float = 2.0,
+  action_name: str | None = None,
+) -> torch.Tensor:
+  """Squared excess of the raw (unclipped) actions over ``threshold`` (upstream
+  wuji-mjlab), so the policy's means stay off the [-1, 1] clamp: of one action
+  term (``action_name``) or of all."""
+  if action_name is None:
+    action = env.action_manager.action
+  else:
+    action = env.action_manager.get_term(action_name).raw_action
+  excess = torch.relu(action.abs() - threshold).clamp_max(max_excess)
+  return torch.sum(excess.square(), dim=-1)
 
 
 def fingertip_target_proximity(

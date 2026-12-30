@@ -1823,3 +1823,21 @@ def object_velocity_b(env: ManagerBasedRlEnv) -> torch.Tensor:
 def contact_found(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
   """[N, P] 1 where each of the sensor's primaries is in contact."""
   return (env.scene[sensor_name].data.found > 0).float().reshape(env.num_envs, -1)
+
+
+def training_progress(
+  env, env_ids, warmup_frac: float = 0.05, rampup_frac: float = 0.25
+) -> float:
+  """0 until ``warmup_frac`` of the training's steps, rising linearly to 1 at
+  ``rampup_frac`` (upstream wuji-mjlab's ``linear_progress_curriculum``); 1
+  outside training (no ``max_common_steps``: viewers, evaluation)."""
+  del env_ids
+  total = getattr(env, "max_common_steps", None)
+  if total is None:
+    return 1.0
+  step = float(getattr(env, "common_step_counter", 0))
+  warmup, rampup = (
+    warmup_frac * max(float(total), 1.0),
+    rampup_frac * max(float(total), 1.0),
+  )
+  return float(min(max((step - warmup) / max(rampup - warmup, 1.0), 0.0), 1.0))

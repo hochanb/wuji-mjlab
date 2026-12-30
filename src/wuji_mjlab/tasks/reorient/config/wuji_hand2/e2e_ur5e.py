@@ -51,6 +51,7 @@ from wuji_mjlab.assets.robots.ur5e.ur5e_hand2 import (
 from wuji_mjlab.assets.robots.wuji_hand2_2.hand2_2_model import (
   hand2_2_finger_cover_bodies,
 )
+from wuji_mjlab.tasks.reorient import mdp as rmdp
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.grasp_stage import (
   _JOINT_REWARD_PARAMS,
   _WARMUP_SQUEEZE,
@@ -329,6 +330,15 @@ SOLVER_LS_ITERATIONS = 36
 SOLVER_IMPRATIO = 8.0
 FINGER_EMA_ALPHA = 0.3
 ACTION_RATE_WEIGHT = -0.05
+# Upstream's smoothness penalties on the finger targets (the EMA output, rad):
+# their second (jerk) and first differences, ramped in from 20 % between 5 %
+# and 25 % of the training; and the raw finger actions past 0.9 (off the
+# clamp).
+FINGER_JERK_WEIGHT = -30.0
+FINGER_TARGET_RATE_WEIGHT = -25.0
+FINGER_SAT_HINGE_WEIGHT = -6.0
+SMOOTHNESS_RAMP = {"warmup_frac": 0.05, "rampup_frac": 0.25}
+SMOOTHNESS_RAMP_MIN = 0.2
 HAND_PHYSICS_RANGES = {
   "hand_friction": (0.55, 1.45),
   "hand_kp": (0.75, 1.5),
@@ -769,6 +779,29 @@ def build_e2e_ur5e_env_cfg(
       params={"joint_names": FINGER_FLEX_JOINTS, "limit": FINGER_FLEX_MIN},
     ),
     "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=ACTION_RATE_WEIGHT),
+    "finger_action_hf": RewardTermCfg(
+      func=rmdp.ActionHighFreqPenalty,
+      weight=FINGER_JERK_WEIGHT,
+      params={
+        "action_name": "finger_joint_pos",
+        "curriculum_term": "smoothness_ramp",
+        "curriculum_min": SMOOTHNESS_RAMP_MIN,
+      },
+    ),
+    "finger_target_rate": RewardTermCfg(
+      func=rmdp.ProcessedActionRatePenalty,
+      weight=FINGER_TARGET_RATE_WEIGHT,
+      params={
+        "action_name": "finger_joint_pos",
+        "curriculum_term": "smoothness_ramp",
+        "curriculum_min": SMOOTHNESS_RAMP_MIN,
+      },
+    ),
+    "finger_sat_hinge": RewardTermCfg(
+      func=rmdp.action_sat_hinge,
+      weight=FINGER_SAT_HINGE_WEIGHT,
+      params={"threshold": 0.9, "max_excess": 2.0, "action_name": "finger_joint_pos"},
+    ),
   }
 
   table = ContactMatch(mode="geom", pattern="table", entity="robot")
@@ -881,7 +914,11 @@ def build_e2e_ur5e_env_cfg(
       for k in GRASP_OBSERVATIONS:
         group.terms.pop(k, None)
 
-  curriculum = {}
+  curriculum = {
+    "smoothness_ramp": CurriculumTermCfg(
+      func=emdp.training_progress, params=dict(SMOOTHNESS_RAMP)
+    ),
+  }
   if reward == "simtoolreal":
     _use_simtoolreal_rewards(rewards, events, terminations, observations, curriculum)
   if goal_sequence:
