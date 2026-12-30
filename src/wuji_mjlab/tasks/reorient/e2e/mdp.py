@@ -627,7 +627,9 @@ class E2EGoalCommand(ObjectPoseGoalCommand):
       robot_geoms = set(self.robot.indexing.geom_ids.cpu().tolist())
       object_geoms = set(self.object.indexing.geom_ids.cpu().tolist())
       for g in range(m.ngeom):
+        # Visual (no contacts) and drawn (not the 2.2 hand's disabled meshes).
         visual = not (m.geom_contype[g] or m.geom_conaffinity[g])
+        visual = visual and m.geom_rgba[g, 3] > 0.0
         hand = g in robot_geoms and HAND_PREFIX in m.body(m.geom_bodyid[g]).name
         if visual and (hand or g in object_geoms):
           m.geom_rgba[g] = (0.55, 0.75, 1.0, 0.3)
@@ -715,17 +717,33 @@ def _wrist_gate(cmd: E2EGoalCommand, pos_bound, pos_margin, ori_bound, ori_margi
   return pos, ori
 
 
+# The fingertip facing term counts from FACING_NEAR[1] [m] (pad point to its
+# touching point) out and fades to 1 within FACING_NEAR[0]: it tells a
+# fingertip on the far side of a thin part, but near the target the few-mm
+# vector's direction is noise (a pad pressed onto the surface, 2-3 mm
+# sideways, scored ~0.1 at the reference grasp itself and held the min gate
+# at its floor).
+FACING_NEAR = (0.01, 0.02)
+
+
 def _tip_scores(
   cmd: E2EGoalCommand,
   scale: float = 0.02,
   angle_power: float = 2.0,
   wide: dict | None = None,
 ) -> torch.Tensor:
-  """Each fingertip's score [N, 5]: exp(-offset / scale) x facing^power; with
-  ``wide`` ({"sigma", "margin"}) the offset's linear + exp mix instead
-  (_linear_exp), so a fingertip far off its target is still pulled back."""
+  """Each fingertip's score [N, 5]: exp(-offset / scale) x facing^power
+  (facing faded to 1 near the target: FACING_NEAR); with ``wide`` ({"sigma",
+  "margin"}) the offset's linear + exp mix instead (_linear_exp), so a
+  fingertip far off its target is still pulled back."""
   offset, cos = cmd.tip_errors()
   facing = (1.0 - torch.acos(cos.clamp(-1.0, 1.0)) / math.pi).pow(angle_power)
+  # |tip - target| (object frame): the offset plus the pad depth on the normal.
+  rel = offset + cmd._pad_depth * cmd._g_tip_nrm[cmd.grasp_index]
+  near, far = FACING_NEAR
+  w = ((rel.norm(dim=-1) - near) / (far - near)).clamp(0.0, 1.0)
+  w = w * w * (3.0 - 2.0 * w)  # smoothstep
+  facing = 1.0 - w * (1.0 - facing)
   d = offset.norm(dim=-1)
   if wide is None:
     return torch.exp(-d / scale) * facing

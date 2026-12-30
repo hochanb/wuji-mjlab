@@ -40,6 +40,7 @@ def merge_hand2_palm_cover_hull(
     geom = spec.geom(f"{body_name}_col")
     geom.contype = 0
     geom.conaffinity = 0
+    geom.rgba = [0.0, 0.0, 0.0, 0.0]  # not drawn over the hull (ours)
   mesh = spec.add_mesh(
     name=f"{hand_side[0]}_palm_cover_hull",
     uservert=np.concatenate(points).astype(np.float64, copy=False).ravel(),
