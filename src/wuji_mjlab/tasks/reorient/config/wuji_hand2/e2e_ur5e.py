@@ -126,11 +126,11 @@ PREGRASP = {
 # The object dropped: its origin below this height (base frame) [m].
 DROP_HEIGHT = 0.30
 # Delta action steps at |action| = 1 [rad per 50 Hz step]: 1.5 rad/s for the
-# arm's first three joints, twice that for its wrist (joints 4-6), 2.5 rad/s
-# for the fingers.
+# arm's first three joints, twice that for its wrist (joints 4-6), 5 rad/s
+# for the fingers (which follow 0.35-0.5 rad in a step).
 ARM_DELTA = 0.03
 WRIST_DELTA = 0.06
-FINGER_DELTA = 0.05
+FINGER_DELTA = 0.1
 # Finger joint defaults (the robot's init pose; the reset writes the grasp).
 _HAND_DEFAULT = {
   r".*_finger1_joint1": 0.30,
