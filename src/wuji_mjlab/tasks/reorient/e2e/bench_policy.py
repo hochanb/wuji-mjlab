@@ -90,6 +90,7 @@ class WujiE2EPolicy:
       goal_grasp=self.goal_grasp,
       start="pregrasp",
       hand=self.hand,
+      perception=self._perception(),
     )
     c = train.commands["object_goal"]
     kw = {f.name: getattr(c, f.name) for f in fields(c) if f.init}
@@ -166,6 +167,14 @@ class WujiE2EPolicy:
     self._net = _load_actor(self.checkpoint, dev)
     self._h = None  # the LSTM state (RecurrentActor), zeros at first
     self._check_layout(env)
+
+  def _perception(self) -> str:
+    """What the run's policy knew of the object (its launch.yaml; runs from
+    before the option: "full")."""
+    from wuji_mjlab.rl import onnx_export as ox
+
+    launch = ox._load_yaml(str(self.checkpoint.parent / "params" / "launch.yaml"))
+    return (launch or {}).get("perception") or "full"
 
   def _actor_groups(self) -> tuple[str, ...]:
     """The run's actor observation groups (params/agent.yaml)."""
@@ -270,6 +279,12 @@ def _load_recurrent_actor(sd: dict, agent: dict, device) -> RecurrentActor:
 
   if "block_embed" not in sd:
     raise ValueError("bench policy: a recurrent actor that is not SAPG's")
+  if any(k.startswith("encoder.") for k in sd):
+    raise NotImplementedError(
+      "bench policy: a privileged teacher (its latent encoder); its students "
+      "and it are not supported yet (scripts/train/distill_student.py logs "
+      "their metrics)"
+    )
   w_ih = sd["rnn.rnn.weight_ih_l0"]
   hidden = int(sd["rnn.rnn.weight_hh_l0"].shape[1])
   layers = 1 + max(

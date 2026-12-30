@@ -38,6 +38,11 @@ entropy variant, lambda_ent * follower index); with SAPG the agent's own
 adds to every block).
 ``--resume <model.pt>`` continues a training from a checkpoint of it (the
 stages before the checkpoint's iteration are skipped; logs go to a new run).
+On the e2e ur5e tasks ``--perception`` sets what the policy knows of the
+object (e2e_ur5e.PERCEPTION: full / tracked / initial; default tracked);
+``--teacher`` trains a privileged teacher (ArtManip's): the actor also
+reads the privileged group, through an encoder to a 16-d latent (rl/sapg.py);
+a student is distilled from it with scripts/train/distill_student.py.
 
 Usage:
   CUDA_VISIBLE_DEVICES=0 pixi run train-stages \\
@@ -72,6 +77,7 @@ from wuji_mjlab.rl.sapg import SAPGVecEnvWrapper, sapg_train_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import TASK as E2E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import (
+  DEFAULT_PERCEPTION,
   E2E_UR5E_TASKS,
   build_e2e_ur5e_pickup_stage_env_cfg,
   build_e2e_ur5e_pregrasp_stage_env_cfg,
@@ -150,6 +156,7 @@ def _train(
   task: str = "grasp_stage",
   sapg: dict | None = None,
   init_from: str | None = None,
+  env_kwargs: dict | None = None,
 ) -> None:
   """Run every stage on this process's device (one call per GPU worker).
   With ``resume`` (a checkpoint of this training), continue from the
@@ -184,7 +191,9 @@ def _train(
       break
     stages_run += 1
     iterations = int(ends[i] - max(start_it, ends[i] - stage.advance_after_iterations))
-    env_cfg = TASKS[task][1](training, i, wrist=wrist, glove=glove)
+    env_cfg = TASKS[task][1](
+      training, i, wrist=wrist, glove=glove, **(env_kwargs or {})
+    )
     apply_overrides({"env": env_cfg}, env_overrides)
     env_cfg.seed = agent_cfg.seed + i
     if rank == 0:
@@ -332,11 +341,32 @@ def main() -> None:
     default=None,
     help="checkpoint of this training: continue after its iteration (new log dir)",
   )
+  parser.add_argument(
+    "--perception",
+    choices=("full", "tracked", "initial"),
+    default=None,
+    help="e2e ur5e tasks: what the policy knows of the object "
+    "(e2e_ur5e.PERCEPTION; default tracked)",
+  )
+  parser.add_argument(
+    "--teacher",
+    action="store_true",
+    help="a privileged teacher: the actor also reads the privileged group, "
+    "encoded to a latent (SAPG only; distill a student with "
+    "scripts/train/distill_student.py)",
+  )
   args, overrides = parser.parse_known_args()
   if args.lstm and args.sapg <= 0:
     raise SystemExit("--lstm: with SAPG only (--sapg M, M > 0)")
   if args.lstm is None:
     args.lstm = args.sapg > 0
+  if args.teacher and args.sapg <= 0:
+    raise SystemExit("--teacher: with SAPG only")
+  env_kwargs = {}
+  if args.task in E2E_UR5E_TASKS:
+    env_kwargs["perception"] = args.perception or DEFAULT_PERCEPTION
+  elif args.perception is not None:
+    raise SystemExit("--perception: the e2e ur5e tasks only")
   env_overrides = [o for o in overrides if o.startswith("env.")]
   agent_overrides = [o for o in overrides if o.startswith("agent.")]
   if len(env_overrides) + len(agent_overrides) != len(overrides):
@@ -352,6 +382,11 @@ def main() -> None:
   agent_cfg.upload_model = False
   if args.sapg > 0:
     agent_cfg.algorithm.entropy_coef = 0.0  # the blocks' own coefficients
+  if args.teacher:
+    agent_cfg.obs_groups = {
+      **agent_cfg.obs_groups,
+      "actor": (*agent_cfg.obs_groups["actor"], "privileged"),
+    }
   apply_overrides({"agent": agent_cfg}, agent_overrides)
   agent_cfg.max_iterations = training.total_iterations
 
@@ -392,6 +427,7 @@ def main() -> None:
     log_dir / "params" / "launch.yaml",
     {
       "task": args.task,
+      "training": str(Path(training.path).resolve()),
       "wrist": wrist,
       "glove": args.glove,
       "process_per_stage": args.process_per_stage,
@@ -400,6 +436,8 @@ def main() -> None:
       "sapg": args.sapg,
       "lstm": args.lstm,
       "init_from": args.init_from,
+      "perception": env_kwargs.get("perception"),
+      "teacher": args.teacher,
     },
   )
   sapg = None
@@ -411,6 +449,8 @@ def main() -> None:
       "entropy_step": args.sapg_entropy_step,
       "recurrent": args.lstm,
     }
+    if args.teacher:
+      sapg["encode_groups"] = ["privileged"]
     n_gpus = len(gpu_ids) if gpu_ids else 1
     if args.sapg % n_gpus:
       raise SystemExit(f"SAPG: {args.sapg} blocks are not a multiple of {n_gpus} GPUs")
@@ -437,6 +477,7 @@ def main() -> None:
       args.task,
       sapg,
       args.init_from,
+      env_kwargs,
     )
     if not args.process_per_stage and (gpu_ids is None or len(gpu_ids) == 1):
       if gpu_ids:

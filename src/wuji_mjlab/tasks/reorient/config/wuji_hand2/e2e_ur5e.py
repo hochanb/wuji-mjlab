@@ -303,10 +303,34 @@ GRASP_OBSERVATIONS = ("wrist_target", "tip_error", "joint_goal")
 
 
 # The policy's estimate of the object's pose: off by up to 5 mm per axis and
-# 0.01 rad about each axis, one error a step for the object's pose, the goal
-# error and the fingertip errors.
+# 0.01 rad about each axis, one error a step for everything it reads of the
+# object (its pose and part boxes, the goal error, the wrist target, the
+# fingertip errors).
 OBJECT_POS_NOISE = 0.005
 OBJECT_ROT_NOISE = 0.01
+# What the policy knows of the object (``perception``; e2e.perception):
+# "full" tracked every step; "tracked" a pose tracker with lapses (a delay
+# of up to 3 steps, 60 ms, per episode; each step missed with a chance drawn
+# per episode up to 30 %, the last estimate kept); "initial" seen once at the
+# episode's start. Short of "full", the true values of the object's
+# observations go to the privileged group (true_*).
+PERCEPTION = {
+  "full": {"mode": "full"},
+  "tracked": {"mode": "tracked", "max_delay": 3, "dropout": (0.0, 0.3)},
+  "initial": {"mode": "initial"},
+}
+DEFAULT_PERCEPTION = "tracked"
+OBJECT_OBSERVATIONS = ("object_pose", "goal_error", "wrist_target", "tip_error")
+# The student's history (``student_history`` steps, the "student" group, for
+# its latent encoder): what changes from step to step of the policy's
+# observations.
+STUDENT_TERMS = (
+  "joint_pos",
+  "joint_vel",
+  "object_pose",
+  "object_part_boxes",
+  "actions",
+)
 # Upstream wuji-mjlab (v2026.12.25) settings for the WUJI Hand 2 (its
 # reorient task): 200 Hz physics under the 50 Hz control with its solver
 # iterations and impratio; the finger targets smoothed (EMA) and a stronger
@@ -435,6 +459,8 @@ def build_e2e_ur5e_env_cfg(
   hand: str = DEFAULT_HAND,
   goal_sequence: bool = False,
   glove: bool = False,
+  perception: str = DEFAULT_PERCEPTION,
+  student_history: int = 0,
 ) -> ManagerBasedRlEnvCfg:
   """The env for ``object_name``: starting grasps ``init_grasps`` (grasp
   set folders; default INIT_GRASPS) and the goal grasp set ``goal_grasp``
@@ -456,7 +482,12 @@ def build_e2e_ur5e_env_cfg(
   the current one (e2e.goal_sequence; _use_goal_sequence). ``glove``: the
   WUJI Hand 2.2 with its glove on the arm (upstream wuji-mjlab's model,
   wuji_hand2_2) instead of the older hand; either has upstream's joint
-  dynamics and torque limits and the hand randomization above."""
+  dynamics and torque limits and the hand randomization above.
+  ``perception``: what the policy knows of the object (PERCEPTION);
+  ``student_history`` > 0: a "student" observation group, the last that many
+  steps of STUDENT_TERMS ([N, steps, D], for a student's latent encoder)."""
+  if perception not in PERCEPTION:
+    raise ValueError(f"e2e ur5e: perception {perception!r} not in {tuple(PERCEPTION)}")
   if task not in ("full", "pickup", "align"):
     raise ValueError(f"e2e ur5e: task {task!r} not in ('full', 'pickup', 'align')")
   if reward not in ("gated", "simtoolreal"):
@@ -493,12 +524,14 @@ def build_e2e_ur5e_env_cfg(
   def noisy(n: float) -> Unoise:
     return Unoise(n_min=-n, n_max=n)
 
-  noisy_goal = {
+  # The object as the policy knows it (PERCEPTION), with one error a step.
+  known = {
     **goal,
-    "noise": {
+    "perception": {
       "pos_noise": OBJECT_POS_NOISE,
       "rot_noise": OBJECT_ROT_NOISE,
       "group": "policy",
+      **PERCEPTION[perception],
     },
   }
 
@@ -518,18 +551,18 @@ def build_e2e_ur5e_env_cfg(
       func=mdp.joint_pos_rel, params={"biased": True}, noise=noisy(0.005)
     ),
     "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel, noise=noisy(0.05)),
-    # One error of the object's estimated pose a step, shared with
-    # goal_error and tip_error below.
-    "object_pose": ObservationTermCfg(func=emdp.object_pose_b, params=noisy_goal),
+    # The object (its pose, part boxes, and below what follows from it) as
+    # the policy knows it.
+    "object_pose": ObservationTermCfg(func=emdp.object_pose_b, params=known),
     # The object's big pieces as boxes (base frame), category slots.
     "object_part_boxes": ObservationTermCfg(
       func=emdp.object_part_boxes,
-      params={"compound": object_name},
-      noise=noisy(0.003),
+      params={"compound": object_name, "perception": known["perception"]},
     ),
     **goal_terms,
-    "goal_error": ObservationTermCfg(func=emdp.object_goal_error, params=noisy_goal),
-    "tip_error": ObservationTermCfg(func=emdp.tip_error, params=noisy_goal),
+    "goal_error": ObservationTermCfg(func=emdp.object_goal_error, params=known),
+    "wrist_target": ObservationTermCfg(func=emdp.wrist_target, params=known),
+    "tip_error": ObservationTermCfg(func=emdp.tip_error, params=known),
     "actions": ObservationTermCfg(func=mdp.last_action),
   }
   privileged = {
@@ -543,18 +576,18 @@ def build_e2e_ur5e_env_cfg(
     "grasped": ObservationTermCfg(func=emdp.grasped_flag, params=goal),
     "keypoint_distance": ObservationTermCfg(func=emdp.keypoint_distance, params=goal),
   }
+
+  def true(t: ObservationTermCfg) -> ObservationTermCfg:
+    """The term's true value: no noise, the object as it is."""
+    params = {p: v for p, v in (t.params or {}).items() if p != "perception"}
+    return replace(t, noise=None, params=params)
+
+  if perception != "full":
+    privileged.update({f"true_{k}": true(policy[k]) for k in OBJECT_OBSERVATIONS})
   critic = {
-    # The true values: no noise, nor the shared object-pose error.
-    **{
-      k: replace(
-        t,
-        noise=None,
-        params={p: v for p, v in (t.params or {}).items() if p != "noise"},
-      )
-      for k, t in policy.items()
-    },
+    **{k: true(t) for k, t in policy.items()},
     "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel),
-    **privileged,
+    **{k: t for k, t in privileged.items() if not k.startswith("true_")},
     "hand_object_contacts": ObservationTermCfg(
       func=emdp.contact_found, params={"sensor_name": "finger_object"}
     ),
@@ -564,6 +597,13 @@ def build_e2e_ur5e_env_cfg(
     "privileged": ObservationGroupCfg(dict(privileged), enable_corruption=False),
     "critic": ObservationGroupCfg(dict(critic), enable_corruption=False),
   }
+  if student_history > 0:
+    observations["student"] = ObservationGroupCfg(
+      {k: policy[k] for k in STUDENT_TERMS},
+      enable_corruption=not play,
+      history_length=student_history,
+      flatten_history_dim=False,
+    )
 
   # Delta targets: each step moves the last target by action * delta_scale
   # (a zero action holds it); episodes start at the reset pose, the fingers
@@ -897,7 +937,8 @@ def build_e2e_ur5e_env_cfg(
       rewards.pop(k)
     for group in observations.values():
       for k in GOAL_OBSERVATIONS:
-        group.terms.pop(k)
+        group.terms.pop(k, None)
+        group.terms.pop(f"true_{k}", None)
     rewards["pickup_success"] = RewardTermCfg(
       func=emdp.pickup_success,
       weight=w["pickup_success"],
@@ -922,6 +963,7 @@ def build_e2e_ur5e_env_cfg(
     for group in observations.values():
       for k in GRASP_OBSERVATIONS:
         group.terms.pop(k, None)
+        group.terms.pop(f"true_{k}", None)
 
   curriculum = {
     "smoothness_ramp": CurriculumTermCfg(
@@ -1063,6 +1105,7 @@ def build_e2e_ur5e_stage_env_cfg(
   play: bool = False,
   wrist: bool = False,
   glove: bool = False,
+  **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """The env for one stage of a grasp-stage training file (scripts/train/
   train_stages.py --task e2e_ur5e): its object (a compound in OBJECTS), its
@@ -1085,6 +1128,7 @@ def build_e2e_ur5e_stage_env_cfg(
     goal_grasp=str(goals[0]),
     hand=training.hand,
     glove=glove,
+    **obs_kwargs,
   )
 
 
@@ -1094,6 +1138,7 @@ def build_e2e_ur5e_pickup_stage_env_cfg(
   play: bool = False,
   wrist: bool = False,
   glove: bool = False,
+  **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """The pick-up-only env for one stage of a training file (train_stages.py
   --task e2e_ur5e_pickup): the stage's object from a pre-grasp start; its
@@ -1102,7 +1147,12 @@ def build_e2e_ur5e_pickup_stage_env_cfg(
     raise ValueError("e2e ur5e: --wrist does not apply")
   (obj,) = training.stages[stage_index].objects
   return build_e2e_ur5e_env_cfg(
-    obj.compound, play=play, task="pickup", hand=training.hand, glove=glove
+    obj.compound,
+    play=play,
+    task="pickup",
+    hand=training.hand,
+    glove=glove,
+    **obs_kwargs,
   )
 
 
@@ -1112,6 +1162,7 @@ def build_e2e_ur5e_pregrasp_stage_env_cfg(
   play: bool = False,
   wrist: bool = False,
   glove: bool = False,
+  **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """The full task from a pre-grasp start (pick up, then the goal grasp, the
   goal pose and the press) for one stage of a training file (train_stages.py
@@ -1131,6 +1182,7 @@ def build_e2e_ur5e_pregrasp_stage_env_cfg(
     start="pregrasp",
     hand=training.hand,
     glove=glove,
+    **obs_kwargs,
   )
 
 
@@ -1141,6 +1193,7 @@ def build_e2e_ur5e_align_stage_env_cfg(
   wrist: bool = False,
   glove: bool = False,
   reward: str = "gated",
+  **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """Table to align for one stage of a training file (train_stages.py
   --task table_to_align): from a pre-grasp start pick the stage's object up
@@ -1163,6 +1216,7 @@ def build_e2e_ur5e_align_stage_env_cfg(
     hand=training.hand,
     goal_sequence=reward == "gated",
     glove=glove,
+    **obs_kwargs,
   )
 
 
@@ -1172,11 +1226,12 @@ def build_e2e_ur5e_align_simtoolreal_stage_env_cfg(
   play: bool = False,
   wrist: bool = False,
   glove: bool = False,
+  **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """Table to align with SimToolReal's rewards (train_stages.py --task
   table_to_align_simtoolreal)."""
   return build_e2e_ur5e_align_stage_env_cfg(
-    training, stage_index, play, wrist, glove, reward="simtoolreal"
+    training, stage_index, play, wrist, glove, reward="simtoolreal", **obs_kwargs
   )
 
 

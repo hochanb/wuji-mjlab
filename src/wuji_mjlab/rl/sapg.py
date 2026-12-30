@@ -45,6 +45,13 @@ GPUs.
 The block index of every env reaches the models as an observation group,
 ``sapg_block``, added by ``SAPGVecEnvWrapper``; ``leader_only`` sets it to 0
 everywhere (evaluation, play).
+
+Teacher (``sapg_encode_groups``, as ArtManip's teacher): the actor's
+observation groups named there (e.g. ``privileged``) go through an encoder
+(an MLP, ``sapg_encoder_dims``) to a latent z (``sapg_latent_dim``) that
+joins the other groups' observations as they are; a student
+(scripts/train/distill_student.py) later predicts z from an observation
+history and drives the frozen actor with it (``act_with_latent``).
 """
 
 from __future__ import annotations
@@ -77,6 +84,9 @@ def sapg_train_cfg(
   adaptive_lr: bool = False,
   bounds_coef: float = 0.0,
   reward_scale: float = 1.0,
+  encode_groups: tuple[str, ...] = (),
+  encoder_dims: tuple[int, ...] = (256, 128),
+  latent_dim: int = 16,
 ) -> dict:
   """Turn an rsl_rl train cfg dict (``asdict`` of the runner cfg) into SAPG:
   the algorithm and the block-conditioned actor and critic (``recurrent``:
@@ -104,6 +114,10 @@ def sapg_train_cfg(
     train_cfg["actor"]["rnn_hidden_dim"] = rnn_hidden_dim
   if block_std:
     train_cfg["actor"]["sapg_block_std"] = True
+  if encode_groups:
+    train_cfg["actor"]["sapg_encode_groups"] = list(encode_groups)
+    train_cfg["actor"]["sapg_encoder_dims"] = list(encoder_dims)
+    train_cfg["actor"]["sapg_latent_dim"] = latent_dim
   return train_cfg
 
 
@@ -161,7 +175,9 @@ def _blocks_of(obs: TensorDict) -> torch.Tensor:
 class SAPGMLPModel(MLPModel):
   """``MLPModel`` whose input is the normalized observations followed by the
   learned vector of the sample's block (``sapg_block`` observation);
-  ``sapg_block_std``: a learned log std per block (Gaussian outputs)."""
+  ``sapg_block_std``: a learned log std per block (Gaussian outputs);
+  ``sapg_encode_groups``: those observation groups encoded to a latent
+  (``sapg_encoder_dims``, ``sapg_latent_dim``) in place of their values."""
 
   def __init__(
     self,
@@ -176,9 +192,24 @@ class SAPGMLPModel(MLPModel):
     sapg_num_blocks: int = 1,
     sapg_embed_dim: int = 32,
     sapg_block_std: bool = False,
+    sapg_encode_groups: list[str] | None = None,
+    sapg_encoder_dims: list[int] | tuple[int, ...] = (256, 128),
+    sapg_latent_dim: int = 16,
   ) -> None:
     self._embed_dim = sapg_embed_dim
     std_cfg = dict(distribution_cfg or {})
+    # Columns of the encoded groups and of the others in the concatenated
+    # observations (MLPModel's group order).
+    encode = set(sapg_encode_groups or ())
+    if encode - set(obs_groups[obs_set]):
+      raise ValueError(f"SAPG: encoded groups {encode} not all in {obs_set}")
+    cols, plain, enc = 0, [], []
+    for g in obs_groups[obs_set]:
+      d = obs[g].shape[-1]
+      (enc if g in encode else plain).extend(range(cols, cols + d))
+      cols += d
+    self._latent_dim = sapg_latent_dim if encode else 0
+    self._core_dim = len(plain) + self._latent_dim
     super().__init__(
       obs,
       obs_groups,
@@ -192,6 +223,15 @@ class SAPGMLPModel(MLPModel):
     # As the authors' "extra_param" network: standard normal init.
     self.block_embed = nn.Parameter(torch.randn(sapg_num_blocks, sapg_embed_dim))
     self._init_block_std(sapg_block_std, sapg_num_blocks, output_dim, std_cfg)
+    self.encoder = None
+    if encode:
+      self.register_buffer("_plain_cols", torch.tensor(plain, dtype=torch.long))
+      self.register_buffer("_enc_cols", torch.tensor(enc, dtype=torch.long))
+      layers, d = [], len(enc)
+      for h in sapg_encoder_dims:
+        layers += [nn.Linear(d, h), nn.ELU()]
+        d = h
+      self.encoder = nn.Sequential(*layers, nn.Linear(d, sapg_latent_dim))
 
   # -- per-block std ---------------------------------------------------------
   def _init_block_std(self, on: bool, blocks: int, dim: int, cfg: dict) -> None:
@@ -221,13 +261,28 @@ class SAPGMLPModel(MLPModel):
     self.distribution._distribution = Normal(mlp_output, log_std.exp())
 
   # -- forward ---------------------------------------------------------------
-  def _input(self, obs: TensorDict) -> torch.Tensor:
-    """Normalized observations and the block vector, [..., obs + embed]."""
-    latent = MLPModel.get_latent(self, obs)
-    return torch.cat([latent, self.block_embed[_blocks_of(obs)]], dim=-1)
+  def encode(self, obs: TensorDict) -> torch.Tensor:
+    """[..., latent] the teacher's latent of the encoded groups."""
+    x = MLPModel.get_latent(self, obs)
+    return self.encoder(x[..., self._enc_cols])
+
+  def _input(self, obs: TensorDict, z: torch.Tensor | None = None) -> torch.Tensor:
+    """Normalized observations (the encoded groups as their latent, or
+    ``z`` in its place) and the block vector, [..., core + embed]."""
+    x = MLPModel.get_latent(self, obs)
+    if self.encoder is not None:
+      if z is None:
+        z = self.encoder(x[..., self._enc_cols])
+      x = torch.cat([x[..., self._plain_cols], z], dim=-1)
+    return torch.cat([x, self.block_embed[_blocks_of(obs)]], dim=-1)
 
   def _get_latent_dim(self) -> int:
-    return self.obs_dim + self._embed_dim
+    return self._core_dim + self._embed_dim
+
+  def act_with_latent(self, obs: TensorDict, z: torch.Tensor) -> torch.Tensor:
+    """The deterministic action for one step with ``z`` as the latent (a
+    student's prediction); a recurrent actor steps its hidden state."""
+    return self.distribution.deterministic_output(self.mlp(self._input(obs, z)))
 
   def get_latent(
     self,
@@ -289,6 +344,9 @@ class SAPGRNNModel(SAPGMLPModel):
     sapg_num_blocks: int = 1,
     sapg_embed_dim: int = 32,
     sapg_block_std: bool = False,
+    sapg_encode_groups: list[str] | None = None,
+    sapg_encoder_dims: list[int] | tuple[int, ...] = (256, 128),
+    sapg_latent_dim: int = 16,
     rnn_type: str = "lstm",
     rnn_hidden_dim: int = 1024,
     rnn_num_layers: int = 1,
@@ -307,9 +365,12 @@ class SAPGRNNModel(SAPGMLPModel):
       sapg_num_blocks,
       sapg_embed_dim,
       sapg_block_std,
+      sapg_encode_groups,
+      sapg_encoder_dims,
+      sapg_latent_dim,
     )
     self.rnn = RNN(
-      self.obs_dim + sapg_embed_dim, rnn_hidden_dim, rnn_num_layers, rnn_type
+      self._core_dim + sapg_embed_dim, rnn_hidden_dim, rnn_num_layers, rnn_type
     )
     self.rnn_norm = nn.LayerNorm(rnn_hidden_dim) if rnn_layer_norm else nn.Identity()
 
@@ -326,6 +387,10 @@ class SAPGRNNModel(SAPGMLPModel):
     if masks is not None:
       raise NotImplementedError("SAPGRNNModel: batches go through sequence_forward")
     return self.rnn_norm(self.rnn(self._input(obs)).squeeze(0))
+
+  def act_with_latent(self, obs: TensorDict, z: torch.Tensor) -> torch.Tensor:
+    y = self.rnn_norm(self.rnn(self._input(obs, z)).squeeze(0))
+    return self.distribution.deterministic_output(self.mlp(y))
 
   def sequence_forward(
     self, obs: TensorDict, hidden: HiddenState, dones: torch.Tensor
