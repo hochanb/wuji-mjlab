@@ -1,0 +1,16 @@
+# The older WUJI Hand 2 (train_stages.py --no-glove; its left grasp sets).
+# E2E on the UR5e with the left hand, end to end (cutter_pd): the object on the table, the hand placed
+# near it by IK (pre-grasp start); pick it up, then the goal grasp goal_slider_left,
+# the base-frame goal pose and the press: the thumb pushes the slider, the
+# blade out (train_stages.py --task e2e_ur5e_pregrasp; the initial grasp set
+# below is unused). One stage.
+version: 1
+hand: wuji_hand2_left
+encoding: {name: none, dim: 0}
+object_root: ../objects
+stages:
+  - name: full
+    objects: [cutter_pd]
+    init_grasps: {cutter_pd: [grasps/goal_slider_left]}
+    goal_grasps: {cutter_pd: [grasps/goal_slider_left]}
+    advance: {after_iterations: 20000}

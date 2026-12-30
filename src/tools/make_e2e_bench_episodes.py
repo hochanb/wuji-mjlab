@@ -11,7 +11,7 @@ Run once per benchmark version; the benchmark itself only reads the files.
   python src/tools/make_e2e_bench_episodes.py [--side left|right] \\
       [--objects stapler_pd ...] [--train 2048] [--test 256]
 
-The side's sets come from its training files (e2e_ur5e_<object>_pregrasp_full
+The side's sets come from its training files (e2e_ur5e_<object>_pregrasp_full_noglove
 .yaml for the left hand, ..._right.yaml for the right).
 """
 
@@ -45,10 +45,12 @@ def generate(object_name: str, split: str, count: int, device: str, side: str):
   from wuji_mjlab.tasks.reorient.config.wuji_hand2 import e2e_ur5e as E
   from wuji_mjlab.tasks.reorient.grasp_stage.schema import load_training
 
-  suffix = "" if side == "left" else f"_{side}"
+  # The benchmark's hand is the older Hand 2 (spec): its left sets are the
+  # _noglove training files'.
+  suffix = "_noglove" if side == "left" else f"_{side}"
   yaml = TRAININGS / f"e2e_ur5e_{SHORT[object_name]}_pregrasp_full{suffix}.yaml"
   training = load_training(str(yaml))
-  cfg = E.build_e2e_ur5e_pregrasp_stage_env_cfg(training, 0, play=True)
+  cfg = E.build_e2e_ur5e_pregrasp_stage_env_cfg(training, 0, play=True, glove=False)
   cfg.scene.num_envs = count
   cfg.seed = SEEDS[split]
   cfg.sim.njmax = spec.NJMAX

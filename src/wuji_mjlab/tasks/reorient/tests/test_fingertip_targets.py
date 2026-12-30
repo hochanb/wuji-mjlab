@@ -90,4 +90,6 @@ def test_gate_floor_keeps_a_fraction_far_from_the_goal():
   tip = [0.0, 0.0, 0.005]
   at_goal = _reward(tip, gate_floor=0.2)
   assert at_goal == pytest.approx(_reward(tip))
-  assert _reward(tip, ori_err=2.5, gate_floor=0.2) == pytest.approx(0.2 * at_goal, rel=1e-3)
+  assert _reward(tip, ori_err=2.5, gate_floor=0.2) == pytest.approx(
+    0.2 * at_goal, rel=1e-3
+  )

@@ -77,7 +77,9 @@ from wuji_mjlab.rl.sapg import SAPGVecEnvWrapper, sapg_train_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import TASK as E2E_TASK
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e import build_e2e_env_cfg
 from wuji_mjlab.tasks.reorient.config.wuji_hand2.e2e_ur5e import (
+  DEFAULT_GLOVE,
   DEFAULT_PERCEPTION,
+  DEFAULT_VALUE_GROUPS,
   E2E_UR5E_TASKS,
   VALUE_GROUPS,
   build_e2e_ur5e_pickup_stage_env_cfg,
@@ -292,10 +294,13 @@ def main() -> None:
   )
   parser.add_argument(
     "--glove",
-    action="store_true",
-    help="put the glove covers on the hand (soft covers on hard links; "
-    "default: bare hand); on the e2e ur5e tasks: the WUJI Hand 2.2 with its "
-    "glove (upstream wuji-mjlab's model) instead of the older hand",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help="put the glove covers on the hand (soft covers on hard links); on the "
+    "e2e ur5e tasks: the WUJI Hand 2.2 with its glove (upstream wuji-mjlab's "
+    "model) instead of the older hand (--no-glove; then the *_noglove training "
+    "files). Default: on for the e2e ur5e tasks (e2e_ur5e.DEFAULT_GLOVE), "
+    "off otherwise",
   )
   parser.add_argument(
     "--process-per-stage",
@@ -333,10 +338,11 @@ def main() -> None:
   parser.add_argument(
     "--value-groups",
     default=None,
-    choices=sorted(VALUE_GROUPS),
+    choices=(*sorted(VALUE_GROUPS), "none"),
     help="multi-critic (rl/sapg.py): one critic output per reward group of "
     "this preset (e2e_ur5e.VALUE_GROUPS), each group's advantages normalized "
-    "on their own; SAPG only",
+    "on their own; SAPG only. Default: e2e on the gated-reward e2e ur5e tasks "
+    "with SAPG (DEFAULT_VALUE_GROUPS); none: one critic",
   )
   parser.add_argument(
     "--init-from",
@@ -377,6 +383,12 @@ def main() -> None:
     env_kwargs["perception"] = args.perception or DEFAULT_PERCEPTION
   elif args.perception is not None:
     raise SystemExit("--perception: the e2e ur5e tasks only")
+  if args.glove is None:
+    args.glove = DEFAULT_GLOVE if args.task in E2E_UR5E_TASKS else False
+  if args.value_groups is None and args.sapg > 0:
+    args.value_groups = DEFAULT_VALUE_GROUPS.get(args.task)
+  if args.value_groups == "none":
+    args.value_groups = None
   if args.value_groups and args.sapg <= 0:
     raise SystemExit("--value-groups: with SAPG only (--sapg M, M > 0)")
   env_overrides = [o for o in overrides if o.startswith("env.")]

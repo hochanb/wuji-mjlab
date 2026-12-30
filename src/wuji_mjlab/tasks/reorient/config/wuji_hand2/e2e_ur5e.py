@@ -70,6 +70,9 @@ OBJECTS = ("stapler_pd", "spray_pd", "cutter_pd", "tong_pd", "syringe_pd")
 # default. Grasp sets are per hand (GOAL_GRASPS, INIT_GRASPS).
 HAND_SIDES = {"wuji_hand2_left": "left", "wuji_hand2_right": "right"}
 DEFAULT_HAND = "wuji_hand2_left"
+# The hand on the arm: the WUJI Hand 2.2 with its glove (upstream
+# wuji-mjlab's model); False: the older Hand 2.
+DEFAULT_GLOVE = True
 
 TABLE_TOP = UR5E_TABLE_POS[2] + UR5E_TABLE_SIZE[2]  # 0.20 m
 # The middle half of the table (each side half the table's), base frame.
@@ -109,6 +112,10 @@ INIT_GRASPS = {
   "wuji_hand2_left": {
     "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze_left",
     "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press_left",
+  },
+  "wuji_hand2_left_glove": {
+    "tong_pd": _OBJECTS_DIR / "tong_pd" / "grasps" / "goal_squeeze_left_glove",
+    "syringe_pd": _OBJECTS_DIR / "syringe_pd" / "grasps" / "goal_press_left_glove",
   },
 }
 # Pre-grasp starts (start="pregrasp"): the object on the table over the goal
@@ -157,7 +164,9 @@ _GOAL_SETS = {
   "tong_pd": "goal_squeeze",
   "syringe_pd": "goal_press",
 }
-# Goal grasps per hand and object (the left's: grasps/<set>_left).
+# Goal grasps per hand and object (the left's: grasps/<set>_left; the left
+# WUJI Hand 2.2's, its palm frame turned half a turn about z from the older
+# hand's: grasps/<set>_left_glove).
 GOAL_GRASPS = {
   "wuji_hand2_right": {
     o: _OBJECTS_DIR / o / "grasps" / s for o, s in _GOAL_SETS.items()
@@ -165,7 +174,34 @@ GOAL_GRASPS = {
   "wuji_hand2_left": {
     o: _OBJECTS_DIR / o / "grasps" / f"{s}_left" for o, s in _GOAL_SETS.items()
   },
+  "wuji_hand2_left_glove": {
+    o: _OBJECTS_DIR / o / "grasps" / f"{s}_left_glove" for o, s in _GOAL_SETS.items()
+  },
 }
+
+
+def _grasp_key(hand: str, glove: bool) -> str:
+  """GOAL_GRASPS / INIT_GRASPS key: the left glove hand has its own sets."""
+  return f"{hand}_glove" if glove and HAND_SIDES[hand] == "left" else hand
+
+
+def _check_grasp_frame(folders, hand: str, glove: bool) -> None:
+  """The left hands' grasp sets are in their palm frames, which differ (the
+  2.2's turned half a turn about z): the glove's sets are *_glove folders."""
+  if HAND_SIDES[hand] != "left":
+    return
+  for f in folders:
+    if not f:
+      continue
+    name = Path(str(f)).name if Path(str(f)).name != "all" else Path(str(f)).parent.name
+    if name.endswith("_glove") != glove:
+      which = "the WUJI Hand 2.2 (glove)" if glove else "the older hand"
+      raise ValueError(
+        f"e2e ur5e: grasp set {f} is not in {which}'s left palm frame "
+        f"(*_glove sets are the 2.2's); use its training file / sets"
+      )
+
+
 # Table contacts: the arm links may not touch it (penalty, episode ends);
 # the hand may rest on it up to HAND_TABLE_FREE_FORCE, is charged per newton
 # above that and ends the episode above HAND_TABLE_MAX_FORCE.
@@ -278,6 +314,13 @@ VALUE_GROUPS = {
     "press": r"press",
     "other": r".*",
   },
+}
+# The multi-critic preset per task by default (train_stages.py
+# --value-groups; the gated rewards' groups, not SimToolReal's).
+DEFAULT_VALUE_GROUPS = {
+  "table_to_align": "e2e",
+  "grasp_to_actuate": "e2e",
+  "table_to_actuate": "e2e",
 }
 # Finger hyperextension: the flexion joints (fingers 2-5: MCP, PIP, DIP;
 # the thumb's joints 3-4) may bend back to -1.05 rad in the model; their
@@ -473,7 +516,7 @@ def build_e2e_ur5e_env_cfg(
   reward: str = "gated",
   hand: str = DEFAULT_HAND,
   goal_sequence: bool = False,
-  glove: bool = False,
+  glove: bool = DEFAULT_GLOVE,
   perception: str = DEFAULT_PERCEPTION,
   student_history: int = 0,
 ) -> ManagerBasedRlEnvCfg:
@@ -520,8 +563,14 @@ def build_e2e_ur5e_env_cfg(
   if hand not in HAND_SIDES:
     raise ValueError(f"e2e ur5e: hand {hand!r} not in {tuple(HAND_SIDES)}")
   side = HAND_SIDES[hand]
-  if start == "held" and not init_grasps and object_name not in INIT_GRASPS[hand]:
-    raise ValueError(f"e2e ur5e: no starting grasps of {hand} for {object_name}")
+  gkey = _grasp_key(hand, glove)
+  if start == "held" and not init_grasps and object_name not in INIT_GRASPS[gkey]:
+    raise ValueError(f"e2e ur5e: no starting grasps of {gkey} for {object_name}")
+  goal_grasp = str(goal_grasp or GOAL_GRASPS[gkey][object_name])
+  init_grasps = tuple(init_grasps or (str(INIT_GRASPS[gkey].get(object_name, "")),))
+  _check_grasp_frame(
+    (goal_grasp, *(init_grasps if start == "held" else ())), hand, glove
+  )
   joints = ARTICULATIONS[object_name]
   articulation = {
     "joint_names": "|".join(f"cube_{j.name}_joint" for j in joints),
@@ -646,7 +695,7 @@ def build_e2e_ur5e_env_cfg(
       debug_vis=True,
       compound=object_name,
       hand=hand,
-      grasp_folder=str(goal_grasp or GOAL_GRASPS[hand][object_name]),
+      grasp_folder=goal_grasp,
       goal_range=GOAL_RANGE,
       orientation="cone",  # x axis within 45 deg of the base -x, roll +-60 deg
       cone_deg=45.0,
@@ -706,9 +755,7 @@ def build_e2e_ur5e_env_cfg(
       func=emdp.reset_held_at_home,
       mode="reset",
       params={
-        "grasp_sets": tuple(
-          init_grasps or (str(INIT_GRASPS[hand].get(object_name, "")),)
-        ),
+        "grasp_sets": init_grasps,
         "hand": hand,
       },
     )
@@ -1131,7 +1178,7 @@ def build_e2e_ur5e_stage_env_cfg(
   stage_index: int,
   play: bool = False,
   wrist: bool = False,
-  glove: bool = False,
+  glove: bool = DEFAULT_GLOVE,
   **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """The env for one stage of a grasp-stage training file (scripts/train/
@@ -1164,7 +1211,7 @@ def build_e2e_ur5e_pickup_stage_env_cfg(
   stage_index: int,
   play: bool = False,
   wrist: bool = False,
-  glove: bool = False,
+  glove: bool = DEFAULT_GLOVE,
   **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """The pick-up-only env for one stage of a training file (train_stages.py
@@ -1188,7 +1235,7 @@ def build_e2e_ur5e_pregrasp_stage_env_cfg(
   stage_index: int,
   play: bool = False,
   wrist: bool = False,
-  glove: bool = False,
+  glove: bool = DEFAULT_GLOVE,
   **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """The full task from a pre-grasp start (pick up, then the goal grasp, the
@@ -1218,7 +1265,7 @@ def build_e2e_ur5e_align_stage_env_cfg(
   stage_index: int,
   play: bool = False,
   wrist: bool = False,
-  glove: bool = False,
+  glove: bool = DEFAULT_GLOVE,
   reward: str = "gated",
   **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
@@ -1252,7 +1299,7 @@ def build_e2e_ur5e_align_simtoolreal_stage_env_cfg(
   stage_index: int,
   play: bool = False,
   wrist: bool = False,
-  glove: bool = False,
+  glove: bool = DEFAULT_GLOVE,
   **obs_kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """Table to align with SimToolReal's rewards (train_stages.py --task

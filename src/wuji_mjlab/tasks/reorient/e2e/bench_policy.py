@@ -84,12 +84,18 @@ class WujiE2EPolicy:
   def extend_env_cfg(self, cfg):
     from wuji_mjlab.tasks.reorient.config.wuji_hand2 import e2e_ur5e as E
 
+    if self._launch().get("glove"):
+      raise NotImplementedError(
+        "bench policy: the run trained the WUJI Hand 2.2 (glove); the benchmark "
+        "is the older Hand 2 (spec)"
+      )
     train = E.build_e2e_ur5e_env_cfg(
       self.object_name,
       play=True,
       goal_grasp=self.goal_grasp,
       start="pregrasp",
       hand=self.hand,
+      glove=False,  # the benchmark's hand
       perception=self._perception(),
     )
     c = train.commands["object_goal"]
@@ -168,13 +174,17 @@ class WujiE2EPolicy:
     self._h = None  # the LSTM state (RecurrentActor), zeros at first
     self._check_layout(env)
 
+  def _launch(self) -> dict:
+    """The run's params/launch.yaml ({} without one)."""
+    from wuji_mjlab.rl import onnx_export as ox
+
+    path = self.checkpoint.parent / "params" / "launch.yaml"
+    return (ox._load_yaml(str(path)) if path.exists() else None) or {}
+
   def _perception(self) -> str:
     """What the run's policy knew of the object (its launch.yaml; runs from
     before the option: "full")."""
-    from wuji_mjlab.rl import onnx_export as ox
-
-    launch = ox._load_yaml(str(self.checkpoint.parent / "params" / "launch.yaml"))
-    return (launch or {}).get("perception") or "full"
+    return self._launch().get("perception") or "full"
 
   def _actor_groups(self) -> tuple[str, ...]:
     """The run's actor observation groups (params/agent.yaml)."""
