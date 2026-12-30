@@ -1027,7 +1027,7 @@ def build_e2e_ur5e_env_cfg(
       # covers (mesh colliders) need more: a stapler pressed in its grasp
       # asks ~78 per world on average, past 64 the pool overflows, contacts
       # drop and the object is shot off (286 m/s); 96 none. Its constraints
-      # pass 256 in training (stapler: up to 281).
+      # grow as the policy grasps: the stapler asked up to 449 by it 650.
       nconmax=GLOVE_NCONMAX if glove else 64,
       njmax=GLOVE_NJMAX if glove else 256,
       mujoco=MujocoCfg(
@@ -1049,7 +1049,7 @@ def build_e2e_ur5e_env_cfg(
 
 # The contact and constraint pools per world with the glove (sim above).
 GLOVE_NCONMAX = 96
-GLOVE_NJMAX = 384
+GLOVE_NJMAX = 512
 
 
 # Kept with the simtoolreal rewards: the table and finger-safety penalties.
