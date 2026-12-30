@@ -1,0 +1,21 @@
+# The left WUJI Hand 2.2's goal_trigger (spray_pd, --glove): grasps/goal_trigger_left with
+# the object pose in the 2.2 left palm frame (ours turned half a turn about
+# the palm z axis: position and rotation T = diag(-1, -1, 1) times ours); tip
+# targets and finger joints as they are. Made once; not kept in sync.
+version: 1
+hand: wuji_hand2_left
+units: {length: m, angle: rad}
+frames: {object_pose: wrist, tip: object}
+grasps:
+  - id: 0
+    object_pose:
+      pos: [-0.00114, -0.03086, -0.05659]
+      quat_wxyz: [0.21712, -0.68685, 0.65167, -0.23753]
+      weights: {pos: 1, rot: 1}
+    tip:
+      points: [[0.01992, -0.00396, 0.04857], [-0.0013, 0.00112, 0.07481], [0.01871, 0.00788, 0.01418], [0.01953, 0.00524, -0.0152], [0.01691, 0.01125, -0.02934]]
+      normals: [[0.9952, -0.098, 0.0], [0.0, 0.0, 1], [0.8819, 0.4714, 0.0], [0.9569, 0.2903, 0.0], [0.8819, 0.4714, 0.0]]
+      weights: [0.1, 1, 0.1, 0.1, 0.1]
+    joint:
+      q: [0.9712, -0.1145, -0.3621, 1.2066, -0.2337, -0.607, 1.35, 0.7054, 0.9461, 0.0159, 1.1763, 1.1989, 1.1701, 0.0289, 1.2998, 1.0747, 1.1282, 0.0552, 1.352, 1.1199]
+      weights: [1, 1, 1, 1, 1]

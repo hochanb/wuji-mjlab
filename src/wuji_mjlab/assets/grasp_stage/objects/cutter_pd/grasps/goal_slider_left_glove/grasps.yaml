@@ -1,0 +1,21 @@
+# The left WUJI Hand 2.2's goal_slider (cutter_pd, --glove): grasps/goal_slider_left with
+# the object pose in the 2.2 left palm frame (ours turned half a turn about
+# the palm z axis: position and rotation T = diag(-1, -1, 1) times ours); tip
+# targets and finger joints as they are. Made once; not kept in sync.
+version: 1
+hand: wuji_hand2_left
+units: {length: m, angle: rad}
+frames: {object_pose: wrist, tip: object}
+grasps:
+  - id: 0
+    object_pose:
+      pos: [0.03588, -0.02537, -0.08451]
+      quat_wxyz: [0.92495, 0.1912, 0.322, -0.065]
+      weights: {pos: 1, rot: 1}
+    tip:
+      points: [[-0.03677, -0.00304, 0.01232], [0.05255, -0.014, -0.00768], [-0.04558, -0.00045, 0.00732], [-0.06667, 0.00014, 0.00732], [-0.08064, -0.00176, 0.00092]]
+      normals: [[0.0, 0.0, 1], [0.0, 0.0, -1], [0.0, 0.0, 1], [0.0, 0.0, 1], [-1, 0.0, 0.0]]
+      weights: [1, 0.1, 0.1, 0.1, 0.1]
+    joint:
+      q: [-0.2402, -0.0891, 1.0429, 0.2647, 0.4559, -0.4978, 0.0505, 0.8733, 1.4381, -0.2392, 1.5201, 1.4381, 1.4381, -0.2058, 1.6697, 0.9504, 1.4381, 0.2066, 1.6942, 1.3344]
+      weights: [1, 1, 1, 1, 1]

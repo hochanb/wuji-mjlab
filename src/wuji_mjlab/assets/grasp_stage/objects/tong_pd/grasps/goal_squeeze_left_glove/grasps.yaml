@@ -1,0 +1,21 @@
+# The left WUJI Hand 2.2's goal_squeeze (tong_pd, --glove): grasps/goal_squeeze_left with
+# the object pose in the 2.2 left palm frame (ours turned half a turn about
+# the palm z axis: position and rotation T = diag(-1, -1, 1) times ours); tip
+# targets and finger joints as they are. Made once; not kept in sync.
+version: 1
+hand: wuji_hand2_left
+units: {length: m, angle: rad}
+frames: {object_pose: wrist, tip: object}
+grasps:
+  - id: 0
+    object_pose:
+      pos: [0.0327, -0.02467, -0.06557]
+      quat_wxyz: [0.93446, 0.09822, 0.34026, 0.03683]
+      weights: {pos: 1, rot: 1}
+    tip:
+      points: [[0.04943, 0.00084, 0.03499], [0.0341, -0.0075, -0.02101], [-0.03857, -0.0075, 0.00727], [-0.05866, -0.0075, 0.00189], [-0.07798, -0.0075, 0.00085]]
+      normals: [[-0.2588, 0.0, 0.9659], [0.0, 0.0, -1], [0.0, -1, 0.0], [0.2588, 0.0, -0.9659], [-0.2588, 0.0, 0.9659]]
+      weights: [1, 1, 1, 1, 1]
+    joint:
+      q: [-0.4173, -0.2568, 0.6991, 0.0129, -0.0193, -0.5476, 1.1823, 1.4381, 1.3788, -0.2168, 1.5597, 0.5162, 1.4033, 0.01, 1.4284, 0.8039, 1.4381, 0.1718, 1.4388, 0.4781]
+      weights: [1, 1, 1, 1, 1]

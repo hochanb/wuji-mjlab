@@ -1204,6 +1204,7 @@ def pregrasp_table(
   palm_body: str = PALM_BODY,
   robot_cfg: SceneEntityCfg = _ROBOT,
   object_cfg: SceneEntityCfg = _OBJECT,
+  palm_normal: float = 1.0,
 ) -> dict[str, torch.Tensor]:
   """Arm configurations putting the hand in a pre-grasp over the table,
   solved once (CPU, damped least squares from the default pose) and cached:
@@ -1213,7 +1214,8 @@ def pregrasp_table(
   palm's grasp centre (PALM_GRASP_POINT) along the normal. Rows that miss the pose (>5 mm, >0.05 rad), touch the table, add
   contacts, bring a robot collision geom over the table (its bounding box)
   within ``clearance`` [m] of its top, or put the palm outside ``palm_box``
-  (base frame) are dropped. Returns ``arm_q`` [K, 6] and ``target`` [K, 3]
+  (base frame) are dropped. ``palm_normal``: the palm faces +y (1) or -y
+  (-1) of the palm frame. Returns ``arm_q`` [K, 6] and ``target`` [K, 3]
   (base frame)."""
   key = (
     "e2e_pregrasp",
@@ -1227,6 +1229,7 @@ def pregrasp_table(
     seed,
     clearance,
     palm_box,
+    palm_normal,
   )
   cache = env.__dict__.setdefault("_e2e_cache", {})
   if key in cache:
@@ -1261,10 +1264,10 @@ def pregrasp_table(
     phi = rng.uniform(-np.pi, np.pi)
     sin_a = np.sqrt(1.0 - cos_a**2)
     facing = np.array([sin_a * np.cos(phi), sin_a * np.sin(phi), -cos_a])
-    rot = _frame_from_facing(facing, rng.uniform(-np.pi, np.pi))
+    rot = _frame_from_facing(palm_normal * facing, rng.uniform(-np.pi, np.pi))
     dist = rng.uniform(*distance)
-    # target = palm + R (grasp_pt + (0, dist, 0)): dist in front of the palm.
-    palm_pos = target - rot @ (grasp_pt + np.array([0.0, dist, 0.0]))
+    # target = palm + R (grasp_pt + (0, +-dist, 0)): dist in front of the palm.
+    palm_pos = target - rot @ (grasp_pt + np.array([0.0, palm_normal * dist, 0.0]))
     palm_quat = np.empty(4)
     mujoco.mju_mat2Quat(palm_quat, rot.ravel())
     d.qpos[qadr] = q_home
@@ -1302,11 +1305,13 @@ def reset_pregrasp(
   drop_height: float = 0.005,
   robot_cfg: SceneEntityCfg = _ROBOT,
   object_cfg: SceneEntityCfg = _OBJECT,
+  command_name: str = "object_goal",
 ) -> None:
   """The object resting on the table at a pre-grasp table row's target
   (x, y; random roll and yaw, its lowest point ``drop_height`` above the
   top) and the arm in that row's pre-grasp; the fingers stay at the robot's
-  default (run after the robot joint reset)."""
+  default (run after the robot joint reset). The palm faces the side of the
+  palm frame (+-y) the goal grasps hold the object on."""
   env_ids = resolve_env_ids(env, env_ids)
   n = len(env_ids)
   if n == 0:
@@ -1314,7 +1319,10 @@ def reset_pregrasp(
   dev = env.device
   robot: Entity = env.scene[robot_cfg.name]
   obj: Entity = env.scene[object_cfg.name]
-  tab = pregrasp_table(env, **table_params)
+  side = _cmd(env, command_name)._g_obj_pos[:, 1].mean()
+  tab = pregrasp_table(
+    env, **{"palm_normal": 1.0 if side >= 0 else -1.0, **table_params}
+  )
   rows = torch.randint(0, tab["arm_q"].shape[0], (n,), device=dev)
   q = tab["arm_q"][rows]
   robot.write_joint_state_to_sim(

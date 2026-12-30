@@ -262,6 +262,7 @@ def _apply_collision_overlay(spec: mujoco.MjSpec, hand_side: str) -> mujoco.MjSp
     mesh.name = f"{geom_name}_mesh_disabled"
     mesh.contype = 0
     mesh.conaffinity = 0
+    mesh.rgba = [0.0, 0.0, 0.0, 0.0]  # not drawn over the capsule (ours)
     spec.body(body_name).add_geom(
       name=geom_name,
       type=mujoco.mjtGeom.mjGEOM_CAPSULE,

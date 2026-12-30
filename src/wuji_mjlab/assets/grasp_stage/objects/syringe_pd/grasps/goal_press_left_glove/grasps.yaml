@@ -1,0 +1,21 @@
+# The left WUJI Hand 2.2's goal_press (syringe_pd, --glove): grasps/goal_press_left with
+# the object pose in the 2.2 left palm frame (ours turned half a turn about
+# the palm z axis: position and rotation T = diag(-1, -1, 1) times ours); tip
+# targets and finger joints as they are. Made once; not kept in sync.
+version: 1
+hand: wuji_hand2_left
+units: {length: m, angle: rad}
+frames: {object_pose: wrist, tip: object}
+grasps:
+  - id: 0
+    object_pose:
+      pos: [0.00987, -0.02711, -0.13063]
+      quat_wxyz: [0.64056, 0.17716, 0.72579, 0.17752]
+      weights: {pos: 1, rot: 1}
+    tip:
+      points: [[-0.07505, 0.00221, -0.00149], [-0.03205, -0.006, 0.00843], [-0.03205, -0.006, -0.018], [-0.07505, 0.00636, -0.00636], [-0.07505, 0.00636, -0.00636]]
+      normals: [[-1, 0.0, 0.0], [-1, 0.0, 0.0], [-1, 0.0, 0.0], [-1, 0.0, 0.0], [-1, 0.0, 0.0]]
+      weights: [1, 0.1, 0.1, 0.1, 0.1]
+    joint:
+      q: [0.5842, -0.9494, 0.9402, 1.1477, 0.5836, -0.0424, 0.8538, 1.1563, 0.7641, 0.1045, 0.7972, 0.8583, 1.342, -0.0333, 1.6486, 0.6747, 1.4382, 0.0358, 1.708, 0.7198]
+      weights: [1, 1, 1, 1, 1]
